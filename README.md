@@ -193,7 +193,7 @@ Add Migratool to your MCP client configuration (see [examples/integration/mcp-cl
 ```
 
 ### 3. Documentation & AI Agent Skill
-- [AI Agent Skill (`.agents/skills/migratool/SKILL.md`)](.agents/skills/migratool/SKILL.md) — Drop-in skill file teaching AI agents the zero-shell workflow for all 70 MCP tools (`25` in `--profile agent-os`).
+- [AI Agent Skill (`.agents/skills/migratool/SKILL.md`)](.agents/skills/migratool/SKILL.md) — Drop-in skill file teaching AI agents the zero-shell workflow for all 71 MCP tools (`12` in `--profile core`, `26` in `--profile agent-os`).
 - [Master Product Requirements & Traceability (`docs/PRODUCT_REQUIREMENTS_MASTER.md`)](docs/PRODUCT_REQUIREMENTS_MASTER.md) — Authoritative specification and machine-readable traceability catalog ([`docs/PRODUCT_REQUIREMENTS_MASTER.json`](docs/PRODUCT_REQUIREMENTS_MASTER.json)).
 - [Agent Protocol Reference (`docs/AGENT_PROTOCOL.md`)](docs/AGENT_PROTOCOL.md)
 - [GUI Navigation Guide (`docs/INTERFAZ_NAVEGACION_Y_USO.md`)](docs/INTERFAZ_NAVEGACION_Y_USO.md)

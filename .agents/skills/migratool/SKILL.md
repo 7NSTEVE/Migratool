@@ -1,32 +1,32 @@
 ---
 name: migratool
 description: >
-  Flujo de trabajo óptimo para agentes de IA usando las 70 herramientas MCP y CLI de
-  Migratool v3.1.0 (AI Agent Project OS & Multi-Agent Coordinator): Arranque y orientación en 1 llamada
-  (`agent_wake` y `project_resume` con verificación en vivo disco/Git), Coordinación Multi-Agente de
-  Worktrees (`worktree_inventory` con 4 estados `IMPLEMENTED..DELIVERED`), Gestor de Integración sin
-  tocar el árbol (`integrate_ready` con `git merge-tree`), Manifiestos de Compilación y Trazabilidad
-  Inversa Binario->Código (`build_canonical` / `trace_binary`), Auditoría Segura de Almacenamiento en
-  4 niveles (`storage_audit`), Descubrimiento de Réplicas y Trabajo Huérfano (`discover_replicas`),
-  Trazabilidad Quirúrgica de Requisitos (`project_health` sobre `PRODUCT_REQUIREMENTS_MASTER`),
-  Continuidad de Sesiones (`workstream`), Libro Mayor de Conocimiento (`knowledge`), Docs Hub
-  (`docs_hub`), Linaje FRN (`path_history`), Toolchains (`env_tools`), `repo_map`, `read_bundle`,
-  `batch_edit`, `run_verified`, Motor Ultra-Escala 6M+ archivos y `fs_organize`.
+  Flujo de trabajo óptimo para agentes de IA usando las 71 herramientas MCP y CLI de
+  Migratool v3.2.0 (AI Agent Project OS, Multi-Agent Coordinator & Telemetry Engine): perfil ultra-compacto
+  `--profile core` (`12` supertools, `3,844 B`, `-81.96 %`) + `--compact-wire` (`-47.65 %`), arranque y
+  orientación en 1 llamada (`agent_wake` con `working_set` post-compactación y `project_resume`),
+  telemetría forense multi-hilo (`session_audit`: `analyze`, `discover`, `host_readiness`, `compare`,
+  `audit_instructions`), auditoría visual nativa WIC (`visual_audit` / `read_bundle(images)`),
+  búsqueda multi-patrón en un pase (`search_pattern(patterns[])`), lectura con caché de sesión/diff/multi-símbolo
+  (`read_bundle`), ejecución paralela DAG IOCP (`run_verified(commands[], get_raw_evidence)`),
+  coordinación multi-agente (`worktree_inventory`, `integrate_ready`, `build_canonical`, `storage_audit`,
+  `discover_replicas`, `project_health`, `code_audit`), `workstream`, `knowledge`, `docs_hub`,
+  `path_history`, `env_tools`, `repo_map`, `batch_edit`, Motor Ultra-Escala 6M+ archivos y `fs_organize`.
 ---
 
-# Migratool v3.1.0 — AI Agent Project OS & Multi-Agent Coordinator
+# Migratool v3.2.0 — AI Agent Project OS, Multi-Agent Coordinator & Telemetry Engine
 
 ## Regla de Oro: Arranque en 1 Llamada (`agent_wake` / `project_resume`) y Política Zero-Shell
 
-Cuando el servidor MCP `migratool` esté activo (`--profile agent-os` con 25 super-herramientas en `<= 9 KB` de esquema, o `--profile full` con las 70 herramientas en `<= 22 KB`):
+Cuando el servidor MCP `migratool` esté activo (recomendado **`--profile core --compact-wire`** con `12` super-herramientas en `3,844 B` / `~961 tok/turno` y `-47.65 %` en respuestas JSON-RPC; también disponibles `--profile agent-os` con `26` herramientas en `8,206 B` y `--profile full` con `71` herramientas en `21,511 B`):
 1. **Despertar o retomar cualquier proyecto en 1 sola llamada (`agent_wake`)**:
    - Reconcilia workstreams interrumpidos por cortes de energía, cierres o límites de cuota (`INTERRUPTED_RECOVERABLE`) y operaciones de 7 etapas (`PREPARED..RECOVERY`).
    - Verifica en vivo (`< 3 ms`) el `SHA-256` en disco y `.git/HEAD` (`CONFIRMED`, `STALE`, `MODIFIED_EXTERNALLY`).
-   - Devuelve cuándo se leyó por última vez el árbol completo (`tree_freshness`), alertas proactivas de `knowledge` (`pitfalls`, `method_tried(failed)`), la cola DAG `ready_tasks` y las 7 métricas `BM1..BM7`.
+   - Incluye el paquete de recuperación post-compactación **`working_set`** (`include_working_set: true`) con estado SHA-256 actual de archivos recientes (`UNCHANGED` / `MODIFIED_SINCE_LAST_READ`) y símbolos principales, además de `tree_freshness`, alertas de `knowledge`, cola DAG `ready_tasks` y métricas `BM1..BM7` en vivo.
 2. **Ciclo de desarrollo en 4 llamadas (`BM3`)**:
-   - `agent_wake` $\rightarrow$ `read_bundle` (hasta 25 archivos con skip por `known_sha256`, `FILE_MOVED_HINT` y `knowledge_warnings`) $\rightarrow$ `batch_edit` (7 etapas durables + `idempotency_key`) $\rightarrow$ `run_verified` (`auto_select_tests: true` + destilador de errores `< 500 B`).
-3. **Consultar qué lenguajes, compiladores o SDKs están instalados sin escanear discos (`env_tools`)**:
-   - Funciona **con o sin proyecto activo**: `env_tools({"action": "summary"})`, `env_tools({"action": "query", "query": "cmake"})`, `env_tools({"action": "doctor"})` (detecta `PATH_SHADOWED` como `java` Zulu 11 vs. JDK 21 en `D:\DevTools`).
+   - `agent_wake` $\rightarrow$ `read_bundle` (`session_id`, `items[].symbol` / `items[].symbols[]`, `diff_if_changed: true`, `images[]`, skip `UNCHANGED_IN_SESSION` / `CHANGED_DIFF`) $\rightarrow$ `batch_edit` (7 etapas durables + `idempotency_key`) $\rightarrow$ `run_verified` (`commands[]` en DAG paralelo Win32 IOCP, `auto_select_tests: true`, destilador MSVC/`LNK`/Ninja/Clang/Pytest y `action: "get_raw_evidence"`).
+3. **Consultar toolchains, telemetría e imágenes incluso sin proyecto activo**:
+   - `env_tools`, `session_audit` y `visual_audit` funcionan **con o sin proyecto activo**: `env_tools({"action": "summary"})`, `session_audit({"action": "host_readiness"})`, `session_audit({"action": "discover", "analyze": true, "limit_per_platform": 10})`, `visual_audit({"images": [...], "baseline_dir": "...", "contact_sheet_out": "..."})`.
 
 ---
 
@@ -172,9 +172,37 @@ Migratool v2.1 se autolimpia automáticamente en segundo plano cada 30 minutos (
 
 ---
 
+## 7. Aceleración de Agentes, Telemetría Forense y Auditoría Visual WIC (`v3.2.0`)
+
+1. **Búsqueda multi-patrón en un solo pase (`search_pattern`)**:
+   - Agrupe hasta 25 patrones literales o regex en `patterns: ["TODO", {"name": "fn", "pattern": "int\\s+foo\\(", "is_regex": true}]` leyendo cada archivo una sola vez (`-90 %` llamadas y lecturas de disco), con `count_only: true`, `files_only: true` y `preserve_raw_evidence: true` (`raw_evidence_path`).
+2. **Lectura con caché de sesión, diffs y multi-símbolo (`read_bundle`)**:
+   - Pase `session_id` para activar `session_read_cache` (con poda LRU automática): devuelve `UNCHANGED_IN_SESSION` si el archivo no cambió y `CHANGED_DIFF` (diff unificado compacto) si cambió parcialmente.
+   - Use `items: [{"path": "src/app.cpp", "symbols": ["Widget::Widget", "Widget::run"]}]` para extraer varios símbolos del mismo archivo en una sola lectura (con guarda `SYMBOL_NOT_FOUND` que evita volcar archivos completos).
+3. **Ejecución paralela en DAG sin bucles `wait`/`poll` (`run_verified`)**:
+   - Pase `commands: [{"id": "build", "command": "..."}, {"id": "test", "command": "...", "depends_on": ["build"]}]` supervisados por Win32 IOCP (`JOBOBJECT_ASSOCIATE_COMPLETION_PORT`), con `failed_step_ids` y `errors[]` consolidados en el nivel superior, más `action: "get_raw_evidence"` para inspeccionar líneas exactas del `combined.log` sin pérdida.
+4. **Telemetría forense multi-agente y salud de configuración (`session_audit`)**:
+   - `session_audit({"action": "discover", "analyze": true, "limit_per_platform": 10, "threads": 4})`: descubre y audita en paralelo (`135–164 MB/s`) transcripciones de Codex, Claude Code (separando `subagents/` y deduplicando forks) y Antigravity (deduplicando `transcript.jsonl` frente a `transcript_full.jsonl`).
+   - `session_audit({"action": "host_readiness"})`: auditoría **100 % solo lectura y sanitizada** (jamás lee ni expone secretos `env`) que detecta servidores MCP faltantes/duplicados/obsoletos, perfil `full` vs `core`, encabezados duplicados en `AGENTS.md`/`CLAUDE.md`/`GEMINI.md` y genera fragmentos listos para copiar.
+   - `session_audit({"action": "compare", "baseline_paths": [...], "candidate_paths": [...]})`: comparación A/B empírica con escala de veredicto e indicador de paridad funcional.
+5. **Auditoría visual nativa WIC (`visual_audit` / `read_bundle(images)`)**:
+   - `visual_audit({"images": [...], "baseline_dir": "...", "contact_sheet_out": "sheet.png"})`: descarta capturas idénticas por SHA-256 (`IDENTICAL_TO_BASELINE`), calcula píxeles modificados + `diff_bbox`, detecta fotogramas en blanco y compone una hoja de contacto PNG sin alterar los originales.
+
+---
+
 ## Equivalentes CLI (`migratool-cli-0.3.exe` / `migratool-cli.exe` — Seguro en PowerShell 5.1)
 
 ```powershell
+# Servidor MCP recomendado (perfil core <4 KB + compact-wire)
+migratool-cli-0.3.exe mcp --profile core --compact-wire
+
+# Telemetría forense sin proyecto y auditoría sanitizada de configuración
+'{"action":"host_readiness"}' | migratool-cli-0.3.exe agent session-audit --json-stdin
+'{"action":"discover","limit_per_platform":10,"analyze":true,"summary_only":true,"threads":4}' | migratool-cli-0.3.exe agent session-audit --json-stdin
+
+# Auditoría visual nativa WIC con hoja de contacto
+'{"images":["shot1.png","shot2.png"],"baseline_dir":"base","contact_sheet_out":"sheet.png"}' | migratool-cli-0.3.exe agent visual-audit --json-stdin
+
 # Activar y explorar un archivo de millones de entradas sin tocar su raíz (flags directos)
 migratool-cli-0.3.exe agent activate --path "D:/ArchiveCorpus" --name "ArchiveCorpus" --mode archive
 migratool-cli-0.3.exe agent explore --project <workspace.json> --depth 2 --sort bytes --flat --format columnar

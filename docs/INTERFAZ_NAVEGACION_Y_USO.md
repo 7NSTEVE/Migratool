@@ -13,10 +13,10 @@ El recorrido habitual empieza por las carpetas y los archivos. La GUI usa el mis
 ## Dónde está cada función
 
 - **Inicio:** estado del proyecto y acceso a proyectos recientes mediante el menú Proyecto.
-- **Migración:** origen y destino, archivos pendientes, carpetas, inventario completo y correspondencias registradas.
-- **Actividad:** trabajos, agentes en vivo e historial de cambios.
-- **Revisión:** pruebas, cobertura, duplicados, trabajo existente, símbolos, dependencias, búsqueda y pertenencia a Git/compilación.
-- **Proyecto:** carpetas y configuración, integración con agentes y diagnóstico local.
+- **Migración:** origen y destino, archivos pendientes, cobertura por carpeta, inventario completo, correspondencias registradas, matriz de módulos y problemas del escaneo.
+- **Actividad:** trabajos, agentes en vivo, historial de cambios, sesiones/workstreams, linaje de rutas y coordinación de worktrees (`Vista 30`).
+- **Revisión:** pruebas, fases/tareas/documentos, cobertura, duplicados, archivos ZIP, trabajo existente, símbolos, dependencias, búsqueda, Git/compilación, conocimiento, Docs Hub, requisitos maestros (`Vista 32`), auditoría técnica continua (`Vista 33`) y **telemetría de agentes (`Vista 34`)** con métricas compactas (`K`/`M`/`B`/`%`) de turnos, llamadas, compactaciones, cuota 5h, relectura y tokens exactos en el panel de detalle.
+- **Proyecto:** carpetas y configuración, integración con agentes, diagnóstico local, lenguajes/herramientas del host (`Vista 29`) y compilaciones/almacenamiento (`Vista 31`).
 
 Las vistas secundarias se eligen en la lista de cada sección o en **Ir a**. **Ver detalle** muestra las rutas completas y los motivos pendientes de la fila seleccionada. **Copiar rutas** copia las rutas de esa fila. **Detalles técnicos** abre el registro para investigar una operación.
 

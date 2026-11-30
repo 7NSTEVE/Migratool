@@ -37,11 +37,16 @@ Configure `inventory_mode` como `universal` o `source_only` en el JSON del proye
 
 ## MCP
 
-Lanzar `migratool-cli-0.3.exe mcp --project <ruta>`. Implementa MCP con handshake `initialize` para las versiones `2024-11-05`, `2025-03-26`, `2025-06-18` y `2025-11-25`. Las solicitudes de otra versión reciben la versión negociable `2025-11-25`. No anuncia la semántica sin handshake de `2026-07-28`; un cliente moderno con fallback debe negociar la versión legacy anunciada.
+Lanzar `migratool-cli-0.3.exe mcp --profile core --compact-wire` (o añadir `--project <ruta>` para vincular un proyecto inicial). Implementa MCP con handshake `initialize` para las versiones `2024-11-05`, `2025-03-26`, `2025-06-18` y `2025-11-25`. Las solicitudes de otra versión reciben la versión negociable `2025-11-25`. No anuncia la semántica sin handshake de `2026-07-28`; un cliente moderno con fallback debe negociar la versión legacy anunciada.
 
-Un mensaje JSON-RPC por línea. Métodos: `initialize`, `notifications/initialized`, `ping`, `tools/list`, `tools/call` y `notifications/cancelled`. No hay texto de diagnóstico en stdout. Solo se admite una operación en curso; el cliente puede cancelarla por `requestId`. El cierre de stdin cancela la operación propia, cierra el watcher y termina el servidor.
+- **Perfiles de esquema (`--profile`):** `core` (`12` super-herramientas, `3,844 B` / `~961 tok/turno`, `-81.96 %` frente a `full`), `agent-os` (`26` herramientas, `8,206 B`) y `full` (`71` herramientas, `21,511 B`, por defecto para compatibilidad).
+- **Compresión de cable (`--compact-wire` o `MIGRATOOL_MCP_COMPACT_WIRE=1`):** omite la duplicación de `structuredContent` en respuestas JSON-RPC (`-47.65 %` bytes en el cable), conservando el payload JSON completo en `content[0].text`.
+- **Inicio sin proyecto (projectless):** `list_workspaces`, `activate_workspace`, `query_workspace`, `env_tools`, `session_audit` y `visual_audit` operan inmediatamente sin `--project`.
+- **Concurrencia WAL:** hasta **4 operaciones de solo lectura simultáneas** sobre SQLite WAL, serializando de forma segura las operaciones de escritura.
 
-Para versiones desde junio de 2025, el resultado principal va en `structuredContent` y el texto contiene un acuse breve para no duplicar los datos. Para versiones anteriores va como JSON compacto en un bloque de texto. `isError:true` distingue errores de ejecución de herramientas; errores JSON-RPC distinguen protocolo o herramienta inexistente.
+Un mensaje JSON-RPC por línea (límite acotado de `16 MiB`). Métodos: `initialize`, `notifications/initialized`, `ping`, `tools/list`, `tools/call` y `notifications/cancelled`. No hay texto de diagnóstico en stdout. El cliente puede cancelar operaciones por `requestId`. El cierre de stdin cancela operaciones activas, cierra el watcher y termina el servidor.
+
+Para versiones desde junio de 2025 sin `--compact-wire`, el resultado estructurado se incluye en `structuredContent` junto con `content[0].text`. Con `--compact-wire` o versiones anteriores va únicamente como JSON compacto en `content[0].text`. `isError:true` distingue errores de ejecución de herramientas; errores JSON-RPC distinguen protocolo o herramienta inexistente.
 
 Ejemplo de configuración para clientes que usan `mcpServers`: [examples/integration/mcp-client.json](../examples/integration/mcp-client.json). No se modifica la configuración real de ningún cliente del equipo.
 
