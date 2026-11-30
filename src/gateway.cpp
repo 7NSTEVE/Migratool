@@ -19,6 +19,8 @@
 #include "migratool/workstream.hpp"
 #include "migratool/multiagent_coordinator.hpp"
 #include "migratool/code_audit.hpp"
+#include "migratool/session_telemetry.hpp"
+#include "migratool/visual_audit.hpp"
 #include <algorithm>
 #include <map>
 #include <set>
@@ -769,6 +771,40 @@ Json bound(Json result,const Json& args){
         }
         if(!fit()&&root_node.contains("top_extensions")){root_node.erase("top_extensions");result["truncated"]=true;}
         if(!fit()&&root_node.contains("subdirs")&&root_node["subdirs"].empty()){root_node.erase("subdirs");result["truncated"]=true;}
+    }
+    if(!fit()&&result.contains("content")&&result["content"].is_string()){
+        auto body=result["content"].get<std::string>();
+        const size_t current_dump=result.dump().size();
+        const size_t excess=current_dump>static_cast<size_t>(budget)?(current_dump-static_cast<size_t>(budget)+160):0;
+        if(excess<body.size()&&body.size()-excess>=64){
+            size_t end=body.size()-excess;
+            while(end>0&&end<body.size()&&(static_cast<unsigned char>(body[end])&0xc0)==0x80)--end;
+            result["content"]=body.substr(0,end);
+            result["truncated"]=true;
+        }
+    }
+    if(!fit()&&result.contains("results_by_pattern")&&result["results_by_pattern"].is_array()){
+        result["truncated"]=true;
+        bool trimmed_any=true;
+        while(!fit()&&trimmed_any){
+            trimmed_any=false;
+            for(auto& entry:result["results_by_pattern"]){
+                if(!entry.is_object())continue;
+                if(entry.contains("items")&&entry["items"].is_array()&&!entry["items"].empty()){
+                    entry["items"].erase(entry["items"].size()-1);
+                    entry["returned"]=entry["items"].size();
+                    entry["truncated"]=true;
+                    trimmed_any=true;
+                    if(fit())break;
+                }else if(entry.contains("files")&&entry["files"].is_array()&&!entry["files"].empty()){
+                    entry["files"].erase(entry["files"].size()-1);
+                    entry["returned"]=entry["files"].size();
+                    entry["truncated"]=true;
+                    trimmed_any=true;
+                    if(fit())break;
+                }
+            }
+        }
     }
     for (const auto* key : {"items", "rows"}) {
         if (!result.contains(key) || !result[key].is_array() || fit()) continue;
@@ -3323,6 +3359,8 @@ Json agent_request(const Project& p,const std::string& tool,const Json& raw_args
     else if(tool=="discover_replicas")result=tool_discover_replicas(p,db,args);
     else if(tool=="project_health")result=tool_project_health(p,db,args);
     else if(tool=="code_audit")result=tool_code_audit(p,db,args,cancel);
+    else if(tool=="session_audit")result=tool_session_audit(std::optional<Project>(p),&db,args,cancel);
+    else if(tool=="visual_audit")result=tool_visual_audit(std::optional<Project>(p),&db,args,cancel);
     else if(tool=="session_bootstrap")result=build_session_bootstrap(p,db,args);
     else if(tool=="complete_task")result=run_complete_task(p,args,log,cancel);
     else if(tool=="job_status")result=scale_jobs(p,args);
@@ -3582,16 +3620,17 @@ Json agent_request(const Project& p,const std::string& tool,const Json& raw_args
         tool=="query"||tool=="explore_tree"||tool=="find_files"||tool=="changes_feed"||tool=="search_pattern"||tool=="read_file"||tool=="list_workspaces"||tool=="query_workspace"||tool=="onboard_workspace"||tool=="memory"||tool=="get_diagnostics"||tool=="find_implementations"||tool=="find_declaration"||tool=="housekeep"||
         tool=="find_duplicates"||tool=="verify_archive_vs_dir"||tool=="inspect_workspace_topology"||tool=="organize_plan"||tool=="organize_apply"||tool=="organize_undo"||tool=="organize_verify"||
         tool=="agent_wake"||tool=="delta_since"||tool=="repo_map"||tool=="read_bundle"||tool=="batch_edit"||tool=="run_verified"||tool=="impact_analysis"||tool=="workstream"||tool=="knowledge"||tool=="docs_hub"||tool=="path_history"||tool=="git_intel"||tool=="env_tools"||
-        tool=="worktree_inventory"||tool=="project_resume"||tool=="integrate_ready"||tool=="build_canonical"||tool=="storage_audit"||tool=="discover_replicas"||tool=="project_health"||tool=="code_audit"||
+        tool=="worktree_inventory"||tool=="project_resume"||tool=="integrate_ready"||tool=="build_canonical"||tool=="storage_audit"||tool=="discover_replicas"||tool=="project_health"||tool=="code_audit"||tool=="session_audit"||tool=="visual_audit"||
         tool=="next_tasks"||tool=="evidence_report"||tool=="changes_since"||tool=="history"||paginated_status)){
         const bool coordinator_tool = (tool=="worktree_inventory"||tool=="project_resume"||tool=="integrate_ready"||
                                        tool=="build_canonical"||tool=="storage_audit"||tool=="discover_replicas"||
-                                       tool=="project_health"||tool=="code_audit");
+                                       tool=="project_health"||tool=="code_audit"||tool=="session_audit"||tool=="visual_audit"||
+                                       tool=="read_bundle"||(tool=="search_pattern"&&args.contains("patterns")));
         const bool wide_tool = coordinator_tool ||
-                               (tool=="read_file"||tool=="memory"||tool=="explore_tree"||tool=="find_duplicates"||
+                               (tool=="read_file"||tool=="search_pattern"||tool=="memory"||tool=="explore_tree"||tool=="find_duplicates"||
                                 tool=="inspect_workspace_topology"||tool=="organize_plan"||tool=="organize_apply"||
                                 tool=="organize_verify"||tool=="verify_archive_vs_dir"||
-                                tool=="agent_wake"||tool=="read_bundle"||tool=="batch_edit"||tool=="run_verified"||
+                                tool=="agent_wake"||tool=="batch_edit"||tool=="run_verified"||
                                 tool=="impact_analysis"||tool=="workstream"||tool=="knowledge"||tool=="docs_hub"||
                                 tool=="path_history"||tool=="git_intel"||tool=="env_tools"||tool=="repo_map");
         response_options["token_budget"] = coordinator_tool ? 64000 : (wide_tool ? 16000 : 4000);
@@ -3606,33 +3645,34 @@ Json agent_request(const Project& p,const std::string& tool,const Json& raw_args
 Json agent_tools(const std::string& profile){
     const std::string prof = low_str(profile.empty() ? "full" : profile);
     const std::vector<std::pair<std::string,std::string>> definitions={
-        {"agent_wake","Arranque Agent OS (<25ms): workstreams, disco/Git, frescura y alertas."},
-        {"delta_since","Delta entre turnos: linaje, checkpoints, knowledge, runs y Git HEAD."},
-        {"repo_map","Mapa PageRank del repositorio sobre símbolos y dependencias."},
-        {"read_bundle","Lectura en lote (hasta 25 archivos) con known_sha256."},
-        {"batch_edit","Edición multi-archivo en 7 etapas con snapshot e idempotency_key."},
-        {"run_verified","Ejecutor con toolchain, select_tests y destilador de errores."},
-        {"impact_analysis","Grafo de impacto (AST, docs, tests, linaje y pitfalls)."},
-        {"workstream","Sesiones durables: start|checkpoint|pause|handoff|resume|takeover|status|list|close|rollback."},
-        {"knowledge","Libro mayor epistemológico (verified_fact|test_result|hypothesis|stale)."},
-        {"docs_hub","Docs Hub: index|list|outline|read_section|audit|link|drift_report|search."},
-        {"path_history","Linaje FRN: trace|timeline|moved_since|resolve|tree_scans|gaps."},
-        {"git_intel","Inteligencia Git (<5ms): summary|log|diff|status|blame|repos."},
-        {"env_tools","Toolchains host: summary|query|scan|doctor|bind_project|register_root|pin_tool."},
-        {"worktree_inventory","Inventario de worktrees (IMPLEMENTED..DELIVERED): scan|register|resume."},
-        {"project_resume","Relevo multi-agente en 1 llamada: worktrees, ramas, builds y REQ-*."},
-        {"integrate_ready","Integración con git merge-tree y bloqueo de build final."},
-        {"build_canonical","Manifiestos de build y trazabilidad inversa por SHA-256."},
-        {"storage_audit","Auditoría de almacenamiento con 9 categorías y 4 niveles."},
-        {"discover_replicas","Descubre réplicas y trabajo huérfano (MAIN_PROJECT..ORPHAN_WORK)."},
+        {"agent_wake","Arranque Agent OS: workstreams, working_set, Git y alertas."},
+        {"delta_since","Delta entre turnos: linaje, checkpoints, knowledge y HEAD."},
+        {"repo_map","Mapa PageRank del repo sobre símbolos y dependencias."},
+        {"read_bundle","Lote <=25 archivos/símbolos/imágenes con caché y diff."},
+        {"batch_edit","Edición multi-archivo 7 etapas con snapshot e idempotencia."},
+        {"run_verified","Ejecutor/DAG IOCP, select_tests y get_raw_evidence."},
+        {"impact_analysis","Grafo de impacto: AST, docs, tests, linaje y pitfalls."},
+        {"workstream","Sesiones: start|checkpoint|pause|handoff|resume|close."},
+        {"knowledge","Libro mayor epistemológico: fact|test_result|stale."},
+        {"docs_hub","Docs Hub: index|list|outline|read_section|audit|search."},
+        {"path_history","Linaje FRN: trace|timeline|moved_since|resolve|gaps."},
+        {"git_intel","Git (<5ms): summary|log|diff|status|blame|repos."},
+        {"env_tools","Toolchains host: summary|query|scan|doctor|bind_project."},
+        {"worktree_inventory","Worktrees (IMPLEMENTED..DELIVERED): scan|register|resume."},
+        {"project_resume","Relevo multi-agente: worktrees, ramas, builds y REQ-*."},
+        {"integrate_ready","Integración git merge-tree y bloqueo de build final."},
+        {"build_canonical","Manifiestos de build y trazabilidad inversa SHA-256."},
+        {"storage_audit","Auditoría de almacenamiento (9 categorías, 4 niveles)."},
+        {"discover_replicas","Descubre réplicas y trabajo huérfano."},
         {"project_health","Resumen ejecutivo y matriz PRODUCT_REQUIREMENTS_MASTER."},
-        {"code_audit","Auditoría incremental (AST, C vs C++23, seguridad y verify_claim)."},
+        {"code_audit","Auditoría AST, seguridad, gate_check y verify_claim."},
+        {"session_audit","Telemetría JSONL (Codex/Claude/AGY), A/B e instrucciones."},
         {"activate_workspace","Activa directorio (workspace, archive o migration)."},
         {"list_workspaces","Lista o poda workspaces registrados (list|prune)."},
         {"query_workspace","Consulta solo lectura contra otro workspace."},
         {"onboard_workspace","Orientación del workspace y memoria _onboarding."},
         {"explore_tree","Exploración jerárquica (<10ms): conteos y bytes."},
-        {"find_files","Búsqueda (<25ms) por FTS5, glob, prefijo y extensión."},
+        {"find_files","Búsqueda (<25ms) FTS5, glob, prefijo y extensión."},
         {"changes_feed","Flujo de cambios por identidad NTFS FRN."},
         {"find_duplicates","Deduplicación en 3 etapas (tamaño, 64KiB, SHA-256)."},
         {"verify_archive_vs_dir","Compara .zip contra carpeta por tamaño y CRC32."},
@@ -3641,14 +3681,14 @@ Json agent_tools(const std::string& profile){
         {"organize_apply","Ejecutor WAL 2 fases de organize_plan (execute:true)."},
         {"organize_undo","Reversión idempotente de organize_apply (execute:true)."},
         {"organize_verify","Auditoría post-organización: SHA-256 y Git."},
-        {"memory","Memorias FTS5 Markdown: write|read|edit|list|search|rename|delete."},
+        {"memory","Memorias FTS5 Markdown: write|read|edit|list|search|delete."},
         {"read_file","Lectura quirúrgica por líneas o símbolo con sha256."},
         {"create_file","Crea archivo en raíz autorizada con rollback."},
-        {"edit_file","Edición transaccional: replace_content|replace_lines|insert_at_line|delete_lines."},
-        {"search_pattern","Buscador C++23 multi-hilo (literal/regex) con globs."},
-        {"get_diagnostics","Diagnósticos semánticos vía LSP o índice nativo."},
-        {"find_implementations","Localiza implementaciones vía LSP o índice."},
-        {"find_declaration","Localiza declaración/definición vía LSP o índice."},
+        {"edit_file","Edición transaccional: replace_content|lines|insert|delete."},
+        {"search_pattern","Buscador C++23 multi-hilo single-pass (pattern o patterns[])."},
+        {"get_diagnostics","Diagnósticos semánticos LSP o índice nativo."},
+        {"find_implementations","Localiza implementaciones LSP o índice."},
+        {"find_declaration","Localiza declaración/definición LSP o índice."},
         {"lsp_rename_symbol","Renombrado semántico LSP UTF-16 con rollback."},
         {"restart_language_server","Reinicia servidor LSP del workspace."},
         {"housekeep","Autoaseo: status|run|vacuum (retención P4 y GC)."},
@@ -3667,7 +3707,7 @@ Json agent_tools(const std::string& profile){
         {"inventory_sync","Sincroniza raíces (USN Journal + reconciliador)."},
         {"query","Consulta: files, symbols, references, mappings, phases, tasks."},
         {"edit_symbol","Edición simbólica AST/LSP con rollback."},
-        {"migration_status","Progreso por level: project|files|symbols|modules|phases|tasks|docs."},
+        {"migration_status","Progreso: project|files|symbols|modules|phases|tasks|docs."},
         {"next_tasks","Tareas pendientes con dependencias y evidencia."},
         {"changes_since","Deltas del historial desde since_revision."},
         {"batch_update","Transacción atómica de mapeos, claims, fases y tareas."},
@@ -3677,13 +3717,19 @@ Json agent_tools(const std::string& profile){
         {"connections","Conexiones MCP y estado vivo de procesos."},
         {"statistics","Métricas de invocaciones, bytes y latencia."}};
 
+    static const std::set<std::string> core_set = {
+        "activate_workspace", "agent_wake", "repo_map", "read_bundle", "search_pattern",
+        "batch_edit", "run_verified", "impact_analysis", "workstream", "knowledge",
+        "code_audit", "session_audit"
+    };
+
     static const std::set<std::string> agent_os_set = {
         "activate_workspace", "list_workspaces", "agent_wake", "delta_since", "repo_map",
         "explore_tree", "find_files", "search_pattern", "read_bundle", "batch_edit",
         "run_verified", "impact_analysis", "workstream", "knowledge", "docs_hub",
         "path_history", "git_intel", "env_tools", "inspect_workspace_topology",
         "find_duplicates", "organize_plan", "organize_apply",
-        "project_resume", "project_health", "code_audit"
+        "project_resume", "project_health", "code_audit", "session_audit"
     };
 
     const Json s_str = {{"type","string"}};
@@ -3694,19 +3740,19 @@ Json agent_tools(const std::string& profile){
 
     auto schema_for = [&](const std::string& name) -> Json {
         Json p = {{"project",s_str}};
-        if (name == "agent_wake") { p["actor"]=s_str; p["upsert_tasks"]=s_arr; }
+        if (name == "agent_wake") { p["actor"]=s_str; p["session_id"]=s_str; }
         else if (name == "delta_since") { p["since_iso"]=s_str; p["since_lineage_id"]=s_int; }
         else if (name == "repo_map") { p["focus_files"]=s_arr; p["token_budget"]=s_int; }
-        else if (name == "read_bundle") { p["items"]=s_arr; p["paths"]=s_arr; p["outline_only"]=s_bool; }
-        else if (name == "batch_edit") { p["edits"]=s_arr; p["workstream_id"]=s_str; p["idempotency_key"]=s_str; p["run_verified"]=s_bool; }
-        else if (name == "run_verified") { p["action"]=s_str; p["command"]=s_arr; p["recipe"]=s_str; p["auto_select_tests"]=s_bool; p["touched_paths"]=s_arr; }
+        else if (name == "read_bundle") { p["items"]=s_arr; p["paths"]=s_arr; p["images"]=s_arr; p["session_id"]=s_str; }
+        else if (name == "batch_edit") { p["edits"]=s_arr; p["workstream_id"]=s_str; p["idempotency_key"]=s_str; }
+        else if (name == "run_verified") { p["action"]=s_str; p["command"]=s_arr; p["commands"]=s_arr; p["run_id"]=s_str; }
         else if (name == "impact_analysis") { p["path"]=s_str; p["symbol"]=s_str; }
-        else if (name == "workstream") { p["action"]=s_str; p["workstream_id"]=s_str; p["title"]=s_str; p["goal"]=s_str; p["planned_files"]=s_arr; p["resolution"]=s_str; p["idempotency_key"]=s_str; }
-        else if (name == "knowledge") { p["action"]=s_str; p["id"]=s_str; p["kind"]=s_str; p["title"]=s_str; p["summary"]=s_str; p["outcome"]=s_str; p["verification_status"]=s_str; p["files"]=s_arr; p["query"]=s_str; }
-        else if (name == "docs_hub") { p["action"]=s_str; p["path"]=s_str; p["anchor"]=s_str; p["query"]=s_str; p["code_paths"]=s_arr; }
+        else if (name == "workstream") { p["action"]=s_str; p["workstream_id"]=s_str; p["title"]=s_str; }
+        else if (name == "knowledge") { p["action"]=s_str; p["kind"]=s_str; p["title"]=s_str; p["query"]=s_str; }
+        else if (name == "docs_hub") { p["action"]=s_str; p["path"]=s_str; p["anchor"]=s_str; p["query"]=s_str; }
         else if (name == "path_history") { p["action"]=s_str; p["path"]=s_str; p["frn"]=s_int; p["limit"]=s_int; }
         else if (name == "git_intel") { p["action"]=s_str; p["path"]=s_str; p["limit"]=s_int; p["staged"]=s_bool; }
-        else if (name == "env_tools") { p["action"]=s_str; p["query"]=s_str; p["tool_key"]=s_str; p["root_path"]=s_str; p["recipe"]=s_str; }
+        else if (name == "env_tools") { p["action"]=s_str; p["query"]=s_str; p["tool_key"]=s_str; p["recipe"]=s_str; }
         else if (name == "worktree_inventory") { p["action"]=s_str; p["worktree_path"]=s_str; p["lifecycle_state"]=s_str; }
         else if (name == "project_resume") { p["task_query"]=s_str; }
         else if (name == "integrate_ready") { p["action"]=s_str; p["target_branch"]=s_str; }
@@ -3715,6 +3761,7 @@ Json agent_tools(const std::string& profile){
         else if (name == "discover_replicas") { p["action"]=s_str; p["candidate_paths"]=s_arr; }
         else if (name == "project_health") { p["action"]=s_str; p["req_id"]=s_str; p["query"]=s_str; }
         else if (name == "code_audit") { p["action"]=s_str; p["module_or_path"]=s_str; p["claim_text"]=s_str; }
+        else if (name == "session_audit") { p["action"]=s_str; p["path"]=s_str; p["paths"]=s_arr; }
         else if (name == "activate_workspace") { p["path"]=s_str; p["mode"]=s_str; p["sync"]=s_bool; }
         else if (name == "list_workspaces") { p["available_only"]=s_bool; p["action"]=s_str; }
         else if (name == "query_workspace") { p["workspace"]=s_str; p["tool"]=s_str; p["arguments"]=s_obj; }
@@ -3728,7 +3775,7 @@ Json agent_tools(const std::string& profile){
         else if (name == "organize_apply" || name == "organize_undo" || name == "organize_verify") { p["plan_id"]=s_str; p["execute"]=s_bool; }
         else if (name == "memory") { p["action"]=s_str; p["name"]=s_str; p["content"]=s_str; p["query"]=s_str; }
         else if (name == "read_file" || name == "create_file" || name == "edit_file") { p["path"]=s_str; p["start_line"]=s_int; p["end_line"]=s_int; p["content"]=s_str; p["mode"]=s_str; p["needle"]=s_str; p["replacement"]=s_str; }
-        else if (name == "search_pattern") { p["pattern"]=s_str; p["is_regex"]=s_bool; p["path_prefix"]=s_str; p["limit"]=s_int; }
+        else if (name == "search_pattern") { p["pattern"]=s_str; p["patterns"]=s_arr; p["is_regex"]=s_bool; p["path_prefix"]=s_str; p["limit"]=s_int; }
         else if (name == "get_diagnostics" || name == "find_implementations" || name == "find_declaration" || name == "lsp_rename_symbol") { p["path"]=s_str; p["symbol"]=s_str; p["line"]=s_int; p["new_name"]=s_str; }
         else if (name == "housekeep") { p["action"]=s_str; p["dry_run"]=s_bool; }
         else if (name == "inventory_sync") { p["full"]=s_bool; p["wait"]=s_bool; }
@@ -3746,6 +3793,7 @@ Json agent_tools(const std::string& profile){
 
     Json tools=Json::array();
     for(const auto& [name,description]:definitions){
+        if ((prof == "core" || prof == "slim") && !core_set.contains(name)) continue;
         if (prof == "agent-os" && !agent_os_set.contains(name)) continue;
         const bool mutating =
             name=="inventory_sync"||name=="batch_update"||name=="edit_symbol"||name=="complete_task"||name=="verify"||
@@ -3753,7 +3801,7 @@ Json agent_tools(const std::string& profile){
             name=="backup_catalog"||name=="activate_workspace"||name=="onboard_workspace"||name=="create_file"||name=="edit_file"||
             name=="lsp_rename_symbol"||name=="restart_language_server"||name=="memory"||name=="housekeep"||
             name=="find_duplicates"||name=="organize_plan"||name=="organize_apply"||name=="organize_undo"||name=="list_workspaces"||
-            name=="batch_edit"||name=="run_verified"||name=="workstream"||name=="knowledge"||name=="docs_hub"||name=="env_tools";
+            name=="batch_edit"||name=="run_verified"||name=="workstream"||name=="knowledge"||name=="docs_hub"||name=="env_tools"||name=="session_audit";
         const bool destructive =
             name=="edit_file"||name=="edit_symbol"||name=="lsp_rename_symbol"||name=="complete_task"||
             name=="batch_update"||name=="organize_apply"||name=="organize_undo"||name=="housekeep"||name=="memory"||

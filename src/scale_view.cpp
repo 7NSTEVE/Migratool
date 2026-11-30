@@ -10,6 +10,7 @@
 #include "migratool/workstream.hpp"
 #include "migratool/multiagent_coordinator.hpp"
 #include "migratool/code_audit.hpp"
+#include "migratool/session_telemetry.hpp"
 #include <atomic>
 #include <commctrl.h>
 #include <condition_variable>
@@ -39,6 +40,26 @@ std::string human(const std::string& key,const Json& value){if(value.is_null())r
     if(key=="phase"&&value=="export_publish")return "Guardando resultado";
     if(key=="phase"&&value=="export_finished")return "Resultado guardado";
     if((key=="bytes"||key=="disk_bytes"||key=="size_bytes")&&value.is_number_integer())return utf8(ui::number(std::to_wstring(value.get<int64_t>()),0))+" B";
+    if((key=="input_tokens"||key=="cache_read_tokens"||key=="output_tokens"||key=="reasoning_tokens")&&value.is_number_integer()){
+        const int64_t v=value.get<int64_t>();
+        char buf[32]{};
+        if(v>=1000000000LL){snprintf(buf,sizeof(buf),"%.2f B",static_cast<double>(v)/1e9);return buf;}
+        if(v>=1000000LL){snprintf(buf,sizeof(buf),"%.1f M",static_cast<double>(v)/1e6);return buf;}
+        if(v>=1000LL){snprintf(buf,sizeof(buf),"%.1f K",static_cast<double>(v)/1e3);return buf;}
+        return std::to_string(v);
+    }
+    if((key=="reread_pct"||key=="non_edit_turn_pct"||key=="quota_pct_delta")&&value.is_number()){
+        const double d=value.get<double>();
+        if(key=="quota_pct_delta"&&d<=0.0)return "—";
+        char buf[32]{};snprintf(buf,sizeof(buf),"%.1f %%",d);return buf;
+    }
+    if(key=="platform"&&value.is_string()){
+        const auto pl=value.get<std::string>();
+        if(pl=="codex")return "Codex";
+        if(pl=="claude")return "Claude";
+        if(pl=="antigravity")return "Antigravity";
+        return pl;
+    }
     if(key=="observed_files_per_second"){if(!value.is_number()||value.get<double>()<=0.0)return "—";char b[32]{};snprintf(b,sizeof(b),"%.0f",value.get<double>());return utf8(ui::number(wide(b),0))+ " /s";}
     if(key=="eta_seconds"){if(!value.is_number_integer())return "Faltan datos";auto s=value.get<int64_t>();if(s<60)return std::to_string(s)+" s";if(s<3600)return std::to_string(s/60)+" m "+std::to_string(s%60)+" s";return std::to_string(s/3600)+" h "+std::to_string((s%3600)/60)+" m";}
     if(key.find("percent")!=std::string::npos&&value.is_number()){char buffer[32]{};snprintf(buffer,sizeof(buffer),"%.1f",value.get<double>());return utf8(ui::number(wide(buffer),1)+L" %");}
@@ -95,7 +116,8 @@ std::wstring label(const std::string& key){
         {"worktree_id",L"Worktree"},{"worktree_path",L"Ruta del worktree"},{"branch",L"Rama"},{"head_commit",L"Commit HEAD"},{"owner_agent",L"Agente"},{"lifecycle_state",L"Estado del ciclo"},{"conflict_status",L"Compatibilidad"},{"uncommitted_count",L"Sin confirmar"},{"ahead_count",L"Commits por integrar"},{"disk_bytes",L"Espacio"},
         {"build_id",L"Compilación"},{"conservation_tier",L"Nivel de conservación"},{"category",L"Categoría"},{"integration_completeness",L"Integración"},{"size_bytes",L"Tamaño"},{"file_count",L"Archivos"},{"reason",L"Motivo"},
         {"req_id",L"Requisito"},{"invariants_count",L"Invariantes"},{"traced_files",L"Archivos vinculados"},{"test_suite",L"Suite de prueba"},{"post_change_status",L"Vigencia"},{"status",L"Estado"},
-        {"function_name",L"Función"},{"qualified_name",L"Símbolo"},{"cyclomatic_complexity",L"Complejidad"},{"analysis_source",L"Fuente AST"},{"triage_status",L"Validación"},{"rule_id",L"Regla"},{"severity",L"Severidad"},{"file_path",L"Archivo"}
+        {"function_name",L"Función"},{"qualified_name",L"Símbolo"},{"cyclomatic_complexity",L"Complejidad"},{"analysis_source",L"Fuente AST"},{"triage_status",L"Validación"},{"rule_id",L"Regla"},{"severity",L"Severidad"},{"file_path",L"Archivo"},
+        {"platform",L"Agente"},{"file_name",L"Sesión"},{"total_turns",L"Turnos"},{"total_tool_calls",L"Llamadas"},{"input_tokens",L"Tok. in"},{"cache_read_tokens",L"Caché"},{"output_tokens",L"Tok. out"},{"reasoning_tokens",L"Razonamiento"},{"quota_pct_delta",L"Cuota 5h"},{"compactions",L"Compact."},{"reread_pct",L"Relectura"},{"non_edit_turn_pct",L"Sin edit."},{"migratool_calls",L"Migratool"},{"analyzed_at",L"Analizado (UTC)"}
     };
     const auto found=names.find(key);return found==names.end()?wide(key):found->second;
 }
@@ -276,6 +298,7 @@ struct ScaleView::Impl {
         else if(row.contains("conservation_tier")&&row.contains("category"))preferred={"name","category","conservation_tier","lifecycle_state","size_bytes","reason","path"};
         else if(row.contains("req_id")&&row.contains("post_change_status"))preferred={"req_id","title","category","priority","status","traced_files","test_suite","post_change_status","summary"};
         else if(row.contains("cyclomatic_complexity")||row.contains("triage_status"))preferred={"rule_id","severity","triage_status","qualified_name","cyclomatic_complexity","analysis_source","file_path","summary"};
+        else if(row.contains("platform")&&row.contains("total_tool_calls"))preferred={"platform","file_name","total_turns","total_tool_calls","compactions","quota_pct_delta","reread_pct","non_edit_turn_pct","input_tokens","cache_read_tokens","output_tokens","migratool_calls","analyzed_at"};
         else if(row.contains("migration_percent"))preferred={"path","stage","disposition","migration_percent","state"};
         else if(row.contains("source_path"))preferred={"source_path","target_paths","stage","disposition","declared_complete","actor","at"};
         else if(row.contains("coverage_cause"))preferred={"path","kind","discovered_entries","pending_directories","errors_count","excluded_entries","coverage_cause","last_scanned"};
@@ -333,6 +356,13 @@ struct ScaleView::Impl {
                 else if(key=="lifecycle_state"||key=="conservation_tier"||key=="conflict_status"||key=="triage_status"||key=="post_change_status"||key=="status")width=175;
                 else if(key=="uncommitted_count"||key=="ahead_count"||key=="cyclomatic_complexity"||key=="file_count"||key=="invariants_count")width=120;
                 else if(key=="qualified_name"||key=="function_name"||key=="traced_files"||key=="test_suite"||key=="reason")width=230;
+                else if(key=="platform")width=92;
+                else if(key=="file_name")width=220;
+                else if(key=="total_turns"||key=="migratool_calls")width=74;
+                else if(key=="total_tool_calls"||key=="compactions")width=84;
+                else if(key=="quota_pct_delta"||key=="reread_pct"||key=="non_edit_turn_pct")width=86;
+                else if(key=="input_tokens"||key=="cache_read_tokens"||key=="output_tokens")width=90;
+                else if(key=="analyzed_at")width=168;
                 column.cx=key=="description"||key=="value"||key=="excerpt"?std::max<int>(px(320),bounds.right-ui::type_size(485,dpi)):ui::type_size(width,dpi);
                 column.pszText=name.data();ListView_InsertColumn(table,i++,&column);
             }
@@ -755,6 +785,42 @@ struct ScaleView::Impl {
                 result.left={{"items",items}};
                 result.caption="Auditoría técnica continua · "+std::to_string(ca.value("files_audited",int64_t{0}))+" auditado(s), "+std::to_string(ca.value("files_reused_cache",int64_t{0}))+" en caché · "+std::to_string(ca.value("confirmed_findings_count",int64_t{0}))+" confirmado(s)";
             }
+            else if(view==34){
+                auto tel=tool_session_audit(std::optional<Project>(p),&db,{{"action","list"},{"limit",200}});
+                Json items=tel.value("items",Json::array());
+                if(!query_filter.empty()){
+                    std::string qlow=query_filter;
+                    for(char& ch:qlow)ch=static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+                    Json filtered=Json::array();
+                    for(const auto& row:items){
+                        std::string hay=row.dump();
+                        for(char& ch:hay)ch=static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+                        if(hay.find(qlow)!=std::string::npos)filtered.push_back(row);
+                    }
+                    items=std::move(filtered);
+                }
+                if(items.empty()&&query_filter.empty()){
+                    items.push_back({
+                        {"id","session-telemetry-empty"},
+                        {"platform","—"},
+                        {"file_name","Sin sesiones auditadas aún"},
+                        {"total_turns",int64_t{0}},
+                        {"total_tool_calls",int64_t{0}},
+                        {"input_tokens",int64_t{0}},
+                        {"cache_read_tokens",int64_t{0}},
+                        {"output_tokens",int64_t{0}},
+                        {"quota_pct_delta",0.0},
+                        {"compactions",int64_t{0}},
+                        {"reread_pct",0.0},
+                        {"non_edit_turn_pct",0.0},
+                        {"migratool_calls",int64_t{0}},
+                        {"analyzed_at","Use session_audit(action='analyze', path='...jsonl')"}
+                    });
+                }
+                result.left={{"items",items}};
+                const auto tot=tel.value("totals",Json::object());
+                result.caption="Telemetría de agentes · "+std::to_string(tel.value("sessions_count",size_t(0)))+" sesión(es) · "+std::to_string(tot.value("total_tool_calls",int64_t{0}))+" llamadas · "+std::to_string(tot.value("compactions",int64_t{0}))+" compactaciones";
+            }
             else {args["kind"]="files";result.left=query_page(p,db,args);}
             if(result.caption.empty()){
                 const auto count=result.left.value("items",Json::array()).size();
@@ -770,6 +836,24 @@ struct ScaleView::Impl {
             return;
         }
         const auto& item=data[selected];std::wstring value;
+        if(page==34&&item.contains("platform")){
+            value+=L"Agente: "+wide(human("platform",item["platform"]))+L" · Sesión: "+wide(str_or(item,"file_name"))+L"\r\n";
+            if(item.contains("file_path"))value+=L"Ruta: "+wide(str_or(item,"file_path"))+L"\r\n";
+            value+=L"Turnos: "+std::to_wstring(item.value("total_turns",int64_t{0}))
+                +L" · Llamadas: "+std::to_wstring(item.value("total_tool_calls",int64_t{0}))
+                +L" · Compactaciones: "+std::to_wstring(item.value("compactions",int64_t{0}))
+                +L" · Cuota 5h Δ: "+wide(human("quota_pct_delta",item.value("quota_pct_delta",0.0)))
+                +L" · Relectura: "+wide(human("reread_pct",item.value("reread_pct",0.0)))
+                +L" · Sin edición: "+wide(human("non_edit_turn_pct",item.value("non_edit_turn_pct",0.0)))
+                +L" · Migratool: "+std::to_wstring(item.value("migratool_calls",int64_t{0}))+L"\r\n";
+            value+=L"Tokens exactos — Entrada: "+ui::number(std::to_wstring(item.value("input_tokens",int64_t{0})),0)
+                +L" · Lectura caché: "+ui::number(std::to_wstring(item.value("cache_read_tokens",int64_t{0})),0)
+                +L" · Salida: "+ui::number(std::to_wstring(item.value("output_tokens",int64_t{0})),0)
+                +L" · Razonamiento: "+ui::number(std::to_wstring(item.value("reasoning_tokens",int64_t{0})),0)+L"\r\n";
+            if(item.contains("size_bytes"))value+=L"Tamaño: "+wide(human("size_bytes",item["size_bytes"]))+L" · Analizado: "+wide(str_or(item,"analyzed_at"))+L"\r\n";
+            SetWindowTextW(detail,value.c_str());
+            return;
+        }
         if(page==16&&str_or(item,"kind")=="export_inventory"){
             if(item.contains("scope")&&item["scope"].is_object()&&item["scope"].contains("out"))value+=L"Destino: "+wide(str_or(item["scope"],"out"))+L"\r\n";
             if(item.contains("scope")&&item["scope"].is_object()&&item["scope"].contains("format"))value+=L"Formato: "+wide(str_or(item["scope"],"format"))+L"\r\n";

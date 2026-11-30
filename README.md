@@ -1,8 +1,8 @@
-# Migratool v3.1.0 — AI Agent Project OS & Multi-Agent Coordinator
+# Migratool v3.2.0 — AI Agent Project OS, Multi-Agent Coordinator & Telemetry Engine
 
-**Native Windows C++23 Project OS, Multi-Agent Worktree/Build/Audit Coordinator, Ultra-Scale Filesystem & Code Intelligence Engine (MCP + CLI + Win32 GUI)**
+**Native Windows C++23 Project OS, Multi-Agent Worktree/Build/Audit Coordinator, Agent Session Telemetry & WIC Visual Audit Engine (MCP + CLI + Win32 GUI)**
 
-Migratool v3.1.0 is a local-first, zero-cloud, native Windows C++23 platform engineered specifically to give AI coding agents and software engineers durable memory, crash-proof continuity, fail-closed multi-agent worktree/build governance, real `libclang` continuous technical audit, epistemic knowledge provenance, and massive token/latency savings. It unifies five workloads in a single SQLite/WAL + FTS5 engine:
+Migratool v3.2.0 is a local-first, zero-cloud, native Windows C++23 platform engineered specifically to give AI coding agents and software engineers durable memory, crash-proof continuity, fail-closed multi-agent worktree/build governance, real `libclang` continuous technical audit, empirical multi-platform session telemetry, native WIC visual auditing, epistemic knowledge provenance, and massive token/latency savings. It unifies five workloads in a single SQLite/WAL + FTS5 engine:
 
 1. **AI Agent Project OS (`v3.0.0` — 13 Super-Tools & 2 MCP Profiles)** —
    - **`agent_wake` & `delta_since`**: Single-call orientation (`< 25 ms`) that reconciles workstreams after crashes/power cuts/quota resets, verifies live disk SHA-256 and Git HEAD (`CONFIRMED` / `STALE` / `MODIFIED_EXTERNALLY`), surfaces tree-scan freshness, proactive knowledge warnings, Task DAG `ready_tasks`, and 7 telemetry metrics (`BM1..BM7`).
@@ -11,11 +11,15 @@ Migratool v3.1.0 is a local-first, zero-cloud, native Windows C++23 platform eng
    - **`path_history`, `git_intel` & `env_tools`**: Immutable FRN path lineage with confidence levels (`exact_transactional`, `usn_exact`, `reconciled_inferred`, `journal_gap`), `FILE_MOVED_HINT`, cached Git intelligence (`< 5 ms`), and projectless host toolchain registry (`%LOCALAPPDATA%\Migratool\env_registry.sqlite`, `D:\DevTools` + PATH shadow doctor `PATH_SHADOWED` / `DUPLICATE_VERSION`, recipes `msvc_x64` / `msys2_ucrt64` / `jdk21`).
    - **`repo_map`, `read_bundle`, `batch_edit`, `run_verified`, `impact_analysis`**: Personalized PageRank repo maps, 25-file batch reader with `known_sha256` deduplication, 7-stage atomic multi-file editing, affected-test selector (`select_tests`) + multi-language error distiller, and multi-source impact graph.
    - **Multi-Agent Worktree, Integration, Build Provenance, Safe Storage & Continuous Technical Audit Coordinator (`v3.1.0` — 8 Super-Tools)**: `worktree_inventory` & `project_resume` (4-state lifecycle `IMPLEMENTED -> CONFIRMED -> INTEGRATED -> DELIVERED`, safe `remove_worktree`), `integrate_ready` (non-destructive `git merge-tree --write-tree` + transactional `merge_execute`), `build_canonical` (`.migratool/builds/<build_id>/manifest.json` + CMake preset execution + PID lock + $O(1)$ `trace_binary`), `storage_audit` (9 configurable directory categories + 4 conservation tiers + storage quotas), `discover_replicas` (`MAIN_PROJECT | RELATED_WORKTREE | POSSIBLE_CLONE | ORPHAN_WORK | OFFLINE_DRIVE`), `project_health` (6-question `PRODUCT_REQUIREMENTS_MASTER` traceability & executive supervision summary), and `code_audit` (incremental AST & header-dependency audit, C vs C++23 rules, test-aware security triage `PENDING_VALIDATION`, and anti-hallucination `verify_claim`).
-   - **MCP Schema Compaction (`BM1`)**: `--profile full` (`<= 22,000 B`, 70 tools) and `--profile agent-os` (`<= 9,000 B`, 25 core super-tools).
+   - **Agent Acceleration, Empirical Telemetry & WIC Visual Audit (`v3.2.0`)**:
+     - **`session_audit`**: Multi-threaded C++23 streaming JSONL analyzer for Codex, Claude Code, and Antigravity transcripts (`135–164 MB/s`, `3.71×` parallel speedup), Claude cross-fork message deduplication, Codex 5h quota attribution & error/truncation tracking, corpus `discover`, A/B `compare`, instruction audit (`audit_instructions`), and read-only sanitized `host_readiness`.
+     - **`visual_audit` / `read_bundle(images:[...])`**: Zero-dependency Windows Imaging Component (WIC) baseline SHA-256 skip, pixel diff bounding boxes, blank-frame detection, and lossless N-up PNG contact sheets.
+     - **Surgical Super-Tool Upgrades**: `search_pattern(patterns[])` single-pass multi-pattern search (`-90%` disk reads), `read_bundle` SQLite `session_read_cache` (`UNCHANGED_IN_SESSION` / `CHANGED_DIFF` / `items[].symbols[]` / LRU pruning), `agent_wake` post-compaction `working_set` recovery pack, and `run_verified` Win32 IOCP parallel command DAG (`commands[]`, `get_raw_evidence`, MSVC `LNK` error distiller).
+   - **MCP Schema Compaction (`BM1`) & Compact Wire**: `--profile core` (`12` super-tools, `3,844 B` / `~961 tok/turn`, `-81.96%` vs `full`), `--profile agent-os` (`26` tools, `8,206 B`), `--profile full` (`71` tools, `21,511 B`), and `--compact-wire` (`-47.65%` response bytes).
 2. **Ultra-Scale Filesystem & Archive Engine (6,000,000+ entries)** — Real-time and offline NTFS File Reference Number (`FRN`) tracking, instant hierarchical tree rollups (`< 10 ms`), trigram FTS5 filename/path search (`< 25 ms`), OneDrive/WOF cloud-placeholder discrimination, Win32 `\\?\` support for trailing-space/long paths, and 4-phase topological USN Journal replay without full rescans.
 3. **Universal Deduplication & Reversible Organization Suite (`fs_organize`, M0 Hardened)** — Content deduplication (`size -> 64 KiB -> SHA-256`), libzip CRC32 archive verification, Git fail-closed topology inspection, strict root confinement (`A01`), 2-phase WAL journal (`intent`/`committed`), cross-volume verified SHA-256 moves, idempotent undo, and 3-gate verification.
 4. **General Workspace & Super-Serena Agent Toolkit** — Zero-config external workspace activation (`workspace_kind: production | scratch | test_fixture`), projectless MCP startup, federated read-only queries, persistent FTS5 memories, structural AST search/rewrite, and lazy hybrid LSP bridge wired to `env_registry` with UTF-16 safety and Win32 Job Objects.
-5. **Auditable Cross-Language Migration Control & Apple HIG Win32 GUI (34 Views)** — Semantic indexing (`libclang` + Roslyn), symbol-level SHA-256 tracking, differential verification cases, immutable SQLite audit history, 5 Agent OS views (`25: Workstreams`, `26: Linaje de rutas`, `27: Conocimiento`, `28: Docs Hub`, `29: Lenguajes y herramientas`), and 4 Multi-Agent Coordinator & Audit views (`30: Worktrees`, `31: Compilaciones`, `32: Almacenamiento`, `33: Auditoría Técnica`) under WCAG AAA contrast.
+5. **Auditable Cross-Language Migration Control & Apple HIG Win32 GUI (35 Views)** — Semantic indexing (`libclang` + Roslyn), symbol-level SHA-256 tracking, differential verification cases, immutable SQLite audit history, 5 Agent OS views (`25: Workstreams`, `26: Linaje de rutas`, `27: Conocimiento`, `28: Docs Hub`, `29: Lenguajes y herramientas`), and 5 Multi-Agent Coordinator, Audit & Telemetry views (`30: Worktrees`, `31: Compilaciones`, `32: Requisitos maestros`, `33: Auditoría técnica continua`, `34: Telemetría de agentes`) under WCAG AAA contrast.
 
 ---
 
@@ -62,16 +66,27 @@ Migratool v3.1.0 is a local-first, zero-cloud, native Windows C++23 platform eng
   - Auto-trims the global registry (`sessions` and `activity`).
 - **On-Demand Tool**: `housekeep(action: "status" | "run" | "vacuum", dry_run, deep, compact_full, prune_missing_projects)`.
 
-### 5. Concurrent Projectless MCP Server (70 Tools / 2 Profiles)
+### 5. Concurrent Projectless MCP Server (71 Tools / 3 Profiles + Compact Wire)
 - Supports MCP protocol versions `2024-11-05`, `2025-03-26`, `2025-06-18`, and `2025-11-25` over stdio.
-- **Projectless Startup**: `migratool-cli-0.3.exe mcp` launches cleanly without `--project`; agents can immediately call `list_workspaces`, `activate_workspace`, or `query_workspace` (or pass explicit `project` per call).
-- **Compact Per-Tool Schemas**: Each tool advertises only its relevant input properties (`additionalProperties: true`), saving MCP context tokens on `tools/list`.
+- **Projectless Startup**: `migratool-cli-0.3.exe mcp --profile core --compact-wire` launches cleanly without `--project`; `list_workspaces`, `activate_workspace`, `query_workspace`, `env_tools`, `session_audit`, and `visual_audit` work immediately with or without an active project.
+- **3 Schema Profiles (`BM1`)**: `--profile core` (`12` super-tools, `3,844 B` / `~961 tok/turn`, `-81.96%` vs `full`), `--profile agent-os` (`26` tools, `8,206 B`), and `--profile full` (`71` tools, `21,511 B`); `--compact-wire` removes duplicate `structuredContent` envelopes (`-47.65%` wire response bytes).
 - **Concurrent Read Pool**: Up to **4 simultaneous read-only queries** execute in parallel over SQLite WAL while write operations serialize safely.
 - **Token-Saving Output Modes**: `format: "columnar"`, `flat: true` on `explore_tree`, `preset: "minimal" | "agent"`, explicit `fields` projection, cursor pagination, and `token_budget` with progressive subtree trimming and exact `returned` counts.
 
 ---
 
 ## Verified Benchmarks
+
+### v3.2.0 Agent Acceleration & Telemetry Benchmarks (Exact Output Parity Verified)
+
+| Workload | Baseline | Migratool v3.2.0 | Measured Delta | Parity |
+|---|---:|---:|---:|---|
+| MCP `tools/list` schema (`--profile core` vs `full`) | `21,555 B` (`71` tools) | **`3,888 B`** (`12` tools) | **`-81.96%` bytes** | 12 core super-tools |
+| MCP JSON-RPC wire response (`--compact-wire`) | `12,308 B` | **`6,443 B`** | **`-47.65%` wire bytes** | Identical JSON body |
+| 10-pattern codebase search (73 C++ files) | `10` calls / `730` reads / `4,331 ms` | **`1` call / `73` reads / `399 ms`** | **`-90.0%` reads, `-90.80%` latency** | `749 == 749` hits |
+| 2-round code inspection (4 `.cpp` files) | `8` calls / `434,830 B` | **`2` calls / `19,544 B`** | **`-75.0%` calls, `-95.51%` bytes** | `4/4` symbols + `4/4` cache hits |
+| 10-image GUI diff & inspection (native WIC) | `10` reads / `1,184,035 B` | **`1` contact sheet / `286,510 B`** | **`-90.0%` reads, `-75.80%` bytes** | `10/10` SHA-256 verified |
+| 1.20 GB multi-platform JSONL telemetry (12 files) | `27,305 ms` (serial, `44.2 MB/s`) | **`7,362 ms`** (4 threads, **`163.97 MB/s`**) | **`3.71×` speedup** | Exact numeric parity |
 
 ### 4-Way Competitor Benchmark (`tests/benchmark_competitors.py`, `tiktoken o200k_base`)
 
@@ -126,21 +141,21 @@ ctest --test-dir build/v2 --output-on-failure
 This builds:
 - `build/<dir>/bin/migratool-cli-0.3.exe` (and synchronized alias `migratool-cli.exe`) — CLI & MCP stdio server
 - `build/<dir>/bin/Migratool-0.3.exe` — Native Win32 GUI
-- 18 automated CTest suites covering core engine, gateway, durable scale, live sync, GUI lifecycle, ultra-scale 1M stress tests, Serena workspace/memories/toolkit, LSP bridge, self-housekeeping, and `fs_organize` + USN/OneDrive/trailing-space regressions.
+- **24 automated CTest suites (`100%` passing)** covering core engine, gateway, durable scale, live sync, GUI lifecycle & acceptance, ultra-scale 1M stress tests, Serena workspace/memories/toolkit, LSP bridge, self-housekeeping, `fs_organize` + USN/OneDrive regressions, AI Agent Project OS, multi-agent coordinator, `code_audit`, and `session_telemetry_and_acceleration` (`182` checks).
 
 ---
 
 ## Quick Start
 
-### 1. MCP Server Configuration (Projectless or Bound)
-Add Migratool to your MCP client configuration (see [examples/integration/mcp-client.json](examples/integration/mcp-client.json)). As of v2.1.0, `--project` is optional:
+### 1. MCP Server Configuration (Projectless or Bound — Recommended `--profile core --compact-wire`)
+Add Migratool to your MCP client configuration (see [examples/integration/mcp-client.json](examples/integration/mcp-client.json)). As of v3.2.0, `--profile core --compact-wire` exposes the 12 high-leverage super-tools in `<4 KB` (`~961 tok/turn`) with `-47.65%` wire response overhead:
 
 ```json
 {
   "mcpServers": {
     "migratool": {
       "command": "<PATH_TO_MIGRATOOL>/build/delivery/bin/migratool-cli-0.3.exe",
-      "args": ["mcp"]
+      "args": ["mcp", "--profile", "core", "--compact-wire"]
     }
   }
 }

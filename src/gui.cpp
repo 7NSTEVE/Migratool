@@ -42,13 +42,14 @@ mt::ui::Palette palette=mt::ui::system_palette();
 #define MUTED palette.secondary
 #define BLUE palette.accent
 #define NAV palette.sidebar
-const wchar_t* pages[]={L"Estado del proyecto",L"Origen y destino",L"Símbolos del código",L"Correspondencias registradas",L"Pruebas de comportamiento",L"Cobertura de pruebas",L"Historial de cambios",L"Todos los archivos",L"Archivos pendientes",L"Git y compilación",L"Buscar en el proyecto",L"Dependencias del código",L"Integración con agentes",L"Agentes en vivo",L"Proyectos recientes",L"Código duplicado",L"Trabajos del proyecto",L"Cobertura por carpeta",L"Trabajo existente",L"Diagnóstico local",L"Carpetas y configuración",L"Archivos dentro de ZIP",L"Problemas del escaneo",L"Matriz de módulos",L"Fases, tareas y documentos",L"Sesiones y Handoffs",L"Linaje de rutas y árbol",L"Conocimiento y métodos probados",L"Documentos del proyecto",L"Lenguajes y herramientas del host",L"Coordinación y worktrees",L"Compilaciones y almacenamiento",L"Requisitos maestros",L"Auditoría técnica continua"};
+const wchar_t* pages[]={L"Estado del proyecto",L"Origen y destino",L"Símbolos del código",L"Correspondencias registradas",L"Pruebas de comportamiento",L"Cobertura de pruebas",L"Historial de cambios",L"Todos los archivos",L"Archivos pendientes",L"Git y compilación",L"Buscar en el proyecto",L"Dependencias del código",L"Integración con agentes",L"Agentes en vivo",L"Proyectos recientes",L"Código duplicado",L"Trabajos del proyecto",L"Cobertura por carpeta",L"Trabajo existente",L"Diagnóstico local",L"Carpetas y configuración",L"Archivos dentro de ZIP",L"Problemas del escaneo",L"Matriz de módulos",L"Fases, tareas y documentos",L"Sesiones y Handoffs",L"Linaje de rutas y árbol",L"Conocimiento y métodos probados",L"Documentos del proyecto",L"Lenguajes y herramientas del host",L"Coordinación y worktrees",L"Compilaciones y almacenamiento",L"Requisitos maestros",L"Auditoría técnica continua",L"Telemetría de agentes"};
 const wchar_t* page_subtitle(int p){
     switch(p){
         case 30:return L"Inventario persistente de worktrees, avances por agente y evaluación de fusión sin tocar el árbol.";
         case 31:return L"Manifiestos de compilación, trazabilidad inversa de binarios y auditoría de almacenamiento en cuatro niveles.";
         case 32:return L"Especificación maestra del producto y matriz de trazabilidad entre requisitos, código, pruebas y builds.";
         case 33:return L"Auditoría incremental del código, complejidad sintáctica, seguridad y verificación de entregas.";
+        case 34:return L"Análisis forense de sesiones Codex, Claude y Antigravity: tokens, cuota, compactaciones y relecturas.";
         default:return navigation_groups()[navigation_group(p)].description;
     }
 }

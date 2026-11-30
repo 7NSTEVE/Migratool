@@ -8,7 +8,7 @@ inline const std::array<NavigationGroup,5>& navigation_groups(){
     static const std::array<NavigationGroup,5> groups={{{L"Inicio",L"El estado del proyecto y el siguiente paso.",{0,14}},
         {L"Migración",L"Compare el origen con el destino y registre lo que ya migró.",{1,8,17,7,3,23,22}},
         {L"Actividad",L"Siga los trabajos, worktrees y cambios de sus agentes.",{16,13,6,25,26,30}},
-        {L"Revisión",L"Compruebe resultados, requisitos maestros, auditoría técnica y evidencia.",{4,24,5,15,21,18,2,11,10,9,27,28,32,33}},
+        {L"Revisión",L"Compruebe resultados, requisitos maestros, auditoría técnica, telemetría y evidencia.",{4,24,5,15,21,18,2,11,10,9,27,28,32,33,34}},
         {L"Proyecto",L"Configure carpetas, compilaciones, almacenamiento y herramientas.",{20,12,19,29,31}}}};
     return groups;
 }

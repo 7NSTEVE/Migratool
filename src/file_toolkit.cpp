@@ -499,10 +499,11 @@ Json tool_edit_file(const Project& p, Database& db, const Json& args) {
 
 Json tool_search_pattern(const Project& p, Database& db, const Json& args, Cancel* cancel) {
     auto t0 = std::chrono::steady_clock::now();
-    const std::string pattern = args.at("pattern").get<std::string>();
-    if (pattern.empty()) throw std::runtime_error("search_pattern requiere pattern");
-    const bool is_regex = args.value("is_regex", false);
-    const bool case_sensitive = args.value("case_sensitive", true);
+    const bool def_regex = args.value("is_regex", false);
+    const bool def_case = args.value("case_sensitive", true);
+    const bool count_only = args.value("count_only", false);
+    const bool files_only = args.value("files_only", false);
+    const bool preserve_raw = args.value("preserve_raw_evidence", false);
     const int ctx_default = std::clamp(args.value("context_lines", 0), 0, 20);
     const int ctx_before = std::clamp(args.value("context_before", ctx_default), 0, 20);
     const int ctx_after = std::clamp(args.value("context_after", ctx_default), 0, 20);
@@ -513,6 +514,61 @@ Json tool_search_pattern(const Project& p, Database& db, const Json& args, Cance
     const std::string exclude_glob = args.value("exclude_glob", "");
     const std::string path_prefix = normalize_rel_ft(args.value("path_prefix", ""));
     const std::string req_root = args.value("root", "");
+
+    struct PatternSpec {
+        std::string name;
+        std::string pattern;
+        std::string needle_low;
+        bool is_regex = false;
+        bool case_sensitive = true;
+        std::regex compiled_re;
+    };
+    std::vector<PatternSpec> specs;
+    const bool multi_mode = args.contains("patterns") && args["patterns"].is_array() && !args["patterns"].empty();
+    if (multi_mode) {
+        if (args["patterns"].size() > 25) throw std::runtime_error("search_pattern.patterns soporta hasta 25 patrones por llamada");
+        size_t idx_p = 0;
+        for (const auto& entry : args["patterns"]) {
+            PatternSpec sp;
+            if (entry.is_string()) {
+                sp.pattern = entry.get<std::string>();
+                sp.name = sp.pattern;
+                sp.is_regex = def_regex;
+                sp.case_sensitive = def_case;
+            } else if (entry.is_object()) {
+                sp.pattern = entry.at("pattern").get<std::string>();
+                sp.name = entry.value("name", sp.pattern);
+                sp.is_regex = entry.value("is_regex", def_regex);
+                sp.case_sensitive = entry.value("case_sensitive", def_case);
+            } else {
+                throw std::runtime_error("search_pattern.patterns[] debe contener strings u objetos {pattern,...}");
+            }
+            if (sp.pattern.empty()) throw std::runtime_error("search_pattern.patterns[" + std::to_string(idx_p) + "] vacío");
+            sp.needle_low = sp.case_sensitive ? sp.pattern : lower_ascii_ft(sp.pattern);
+            if (sp.is_regex) {
+                auto flags = std::regex::ECMAScript | std::regex::optimize;
+                if (!sp.case_sensitive) flags |= std::regex::icase;
+                sp.compiled_re = std::regex(sp.pattern, flags);
+            }
+            specs.push_back(std::move(sp));
+            ++idx_p;
+        }
+    } else {
+        const std::string pat = args.at("pattern").get<std::string>();
+        if (pat.empty()) throw std::runtime_error("search_pattern requiere pattern o patterns[]");
+        PatternSpec sp;
+        sp.name = pat;
+        sp.pattern = pat;
+        sp.is_regex = def_regex;
+        sp.case_sensitive = def_case;
+        sp.needle_low = sp.case_sensitive ? sp.pattern : lower_ascii_ft(sp.pattern);
+        if (sp.is_regex) {
+            auto flags = std::regex::ECMAScript | std::regex::optimize;
+            if (!sp.case_sensitive) flags |= std::regex::icase;
+            sp.compiled_re = std::regex(sp.pattern, flags);
+        }
+        specs.push_back(std::move(sp));
+    }
 
     // Gather candidate files from fs_nodes (fast indexed list!) or fallback to files table / disk
     struct CandFile { std::string root_key; std::string rel; fs::path abs; };
@@ -573,21 +629,18 @@ Json tool_search_pattern(const Project& p, Database& db, const Json& args, Cance
         }
     }
 
-    // Pre-compile regex or lowercase needle once
-    std::regex compiled_re;
-    if (is_regex) {
-        auto flags = std::regex::ECMAScript | std::regex::optimize;
-        if (!case_sensitive) flags |= std::regex::icase;
-        compiled_re = std::regex(pattern, flags);
-    }
-    const std::string needle_low = case_sensitive ? pattern : lower_ascii_ft(pattern);
+    struct PatternAccum {
+        Json matches = Json::array();
+        Json raw_matches = Json::array();
+        std::vector<std::string> matched_files;
+        int total_hits = 0;
+        int files_hit = 0;
+    };
+    std::vector<PatternAccum> accums(specs.size());
 
     std::atomic<size_t> next_idx{0};
-    std::atomic<int> total_matches{0};
     std::atomic<int> files_scanned{0};
-    std::atomic<int> files_matched{0};
     std::mutex out_mu;
-    Json matches = Json::array();
 
     const int n_threads = std::clamp<int>(static_cast<int>(std::thread::hardware_concurrency()), 2, 8);
     std::vector<std::thread> workers;
@@ -596,7 +649,7 @@ Json tool_search_pattern(const Project& p, Database& db, const Json& args, Cance
     for (int t = 0; t < n_threads; ++t) {
         workers.emplace_back([&]() {
             for (;;) {
-                if ((cancel && cancel->requested) || total_matches.load() >= max_total) break;
+                if (cancel && cancel->requested) break;
                 size_t idx = next_idx.fetch_add(1);
                 if (idx >= candidates.size()) break;
                 const auto& cand = candidates[idx];
@@ -605,60 +658,82 @@ Json tool_search_pattern(const Project& p, Database& db, const Json& args, Cance
                 if (is_likely_binary(text)) continue;
                 files_scanned.fetch_add(1);
 
-                // Fast file-level pre-check for literal patterns before splitting lines!
-                if (!is_regex) {
-                    if (case_sensitive) {
-                        if (text.find(pattern) == std::string::npos) continue;
-                    } else {
-                        if (lower_ascii_ft(text).find(needle_low) == std::string::npos) continue;
-                    }
-                }
+                // Lazily compute lowercase text & split lines ONLY if at least one pattern matches!
+                std::string text_low;
+                bool text_low_ready = false;
+                std::vector<std::string> lines;
+                bool lines_ready = false;
 
-                auto lines = split_text_lines(text);
-                Json file_hits = Json::array();
-                for (size_t li = 0; li < lines.size(); ++li) {
-                    bool hit = false;
-                    int col = 1;
-                    if (is_regex) {
-                        std::smatch m;
-                        if (std::regex_search(lines[li], m, compiled_re)) {
-                            hit = true;
-                            col = static_cast<int>(m.position()) + 1;
-                        }
-                    } else {
-                        size_t pos = case_sensitive ? lines[li].find(pattern) : lower_ascii_ft(lines[li]).find(needle_low);
-                        if (pos != std::string::npos) {
-                            hit = true;
-                            col = static_cast<int>(pos) + 1;
+                for (size_t pi = 0; pi < specs.size(); ++pi) {
+                    const auto& sp = specs[pi];
+                    if (!sp.is_regex) {
+                        if (sp.case_sensitive) {
+                            if (text.find(sp.pattern) == std::string::npos) continue;
+                        } else {
+                            if (!text_low_ready) { text_low = lower_ascii_ft(text); text_low_ready = true; }
+                            if (text_low.find(sp.needle_low) == std::string::npos) continue;
                         }
                     }
-                    if (!hit) continue;
-                    Json item = {
-                        {"root", cand.root_key},
-                        {"path", cand.rel},
-                        {"line", static_cast<int>(li + 1)},
-                        {"column", col},
-                        {"text", lines[li].size() > 300 ? lines[li].substr(0, 300) + "..." : lines[li]}
-                    };
-                    if (ctx_before > 0 || ctx_after > 0) {
-                        Json ctx = Json::array();
-                        size_t s = (li > static_cast<size_t>(ctx_before)) ? (li - static_cast<size_t>(ctx_before)) : 0;
-                        size_t e = std::min(lines.size() - 1, li + static_cast<size_t>(ctx_after));
-                        for (size_t k = s; k <= e; ++k) {
-                            ctx.push_back(std::to_string(k + 1) + ": " + (lines[k].size() > 240 ? lines[k].substr(0, 240) : lines[k]));
+
+                    if (!lines_ready) { lines = split_text_lines(text); lines_ready = true; }
+                    Json file_hits = Json::array();
+                    int file_hit_count = 0;
+                    for (size_t li = 0; li < lines.size(); ++li) {
+                        bool hit = false;
+                        int col = 1;
+                        if (sp.is_regex) {
+                            std::smatch m;
+                            if (std::regex_search(lines[li], m, sp.compiled_re)) {
+                                hit = true;
+                                col = static_cast<int>(m.position()) + 1;
+                            }
+                        } else {
+                            size_t pos = sp.case_sensitive ? lines[li].find(sp.pattern) : lower_ascii_ft(lines[li]).find(sp.needle_low);
+                            if (pos != std::string::npos) {
+                                hit = true;
+                                col = static_cast<int>(pos) + 1;
+                            }
                         }
-                        item["context"] = std::move(ctx);
+                        if (!hit) continue;
+                        ++file_hit_count;
+                        if (!count_only && !files_only && static_cast<int>(file_hits.size()) < max_per_file) {
+                            Json item = {
+                                {"root", cand.root_key},
+                                {"path", cand.rel},
+                                {"line", static_cast<int>(li + 1)},
+                                {"column", col},
+                                {"text", lines[li].size() > 300 ? lines[li].substr(0, 300) + "..." : lines[li]}
+                            };
+                            if (ctx_before > 0 || ctx_after > 0) {
+                                Json ctx = Json::array();
+                                size_t s = (li > static_cast<size_t>(ctx_before)) ? (li - static_cast<size_t>(ctx_before)) : 0;
+                                size_t e = std::min(lines.size() - 1, li + static_cast<size_t>(ctx_after));
+                                for (size_t k = s; k <= e; ++k) {
+                                    ctx.push_back(std::to_string(k + 1) + ": " + (lines[k].size() > 240 ? lines[k].substr(0, 240) : lines[k]));
+                                }
+                                item["context"] = std::move(ctx);
+                            }
+                            file_hits.push_back(std::move(item));
+                        }
+                        if (files_only) break;
                     }
-                    file_hits.push_back(std::move(item));
-                    if (static_cast<int>(file_hits.size()) >= max_per_file) break;
-                }
-                if (!file_hits.empty()) {
-                    files_matched.fetch_add(1);
-                    std::lock_guard lk(out_mu);
-                    for (auto& h : file_hits) {
-                        if (static_cast<int>(matches.size()) >= max_total) break;
-                        matches.push_back(std::move(h));
-                        total_matches.fetch_add(1);
+                    if (file_hit_count > 0) {
+                        std::lock_guard lk(out_mu);
+                        auto& acc = accums[pi];
+                        acc.files_hit += 1;
+                        acc.total_hits += file_hit_count;
+                        if (files_only || count_only) {
+                            if (static_cast<int>(acc.matched_files.size()) < max_total) {
+                                acc.matched_files.push_back(cand.rel);
+                            }
+                        } else {
+                            for (auto& h : file_hits) {
+                                if (preserve_raw) acc.raw_matches.push_back(h);
+                                if (static_cast<int>(acc.matches.size()) < max_total) {
+                                    acc.matches.push_back(std::move(h));
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -666,19 +741,83 @@ Json tool_search_pattern(const Project& p, Database& db, const Json& args, Cance
     }
     for (auto& w : workers) if (w.joinable()) w.join();
 
+    std::string raw_ev_path;
+    if (preserve_raw) {
+        Json raw_dump = Json::object();
+        for (size_t pi = 0; pi < specs.size(); ++pi) {
+            raw_dump[specs[pi].name] = {
+                {"pattern", specs[pi].pattern},
+                {"total_hits", accums[pi].total_hits},
+                {"files_matched", accums[pi].files_hit},
+                {"items", accums[pi].raw_matches.empty() ? accums[pi].matches : accums[pi].raw_matches}
+            };
+        }
+        const fs::path ev_dir = p.state_dir() / L"searches";
+        std::error_code ec;
+        fs::create_directories(native_path(ev_dir), ec);
+        const fs::path ev_file = ev_dir / wide("search-" + unique_id() + ".json");
+        write_json(ev_file, raw_dump);
+        raw_ev_path = path_text(ev_file);
+    }
+
     auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
-    return {
-        {"schema", "migratool.search_pattern/1"},
-        {"pattern", pattern},
-        {"is_regex", is_regex},
+    if (!multi_mode) {
+        auto& a0 = accums[0];
+        Json out = {
+            {"schema", "migratool.search_pattern/1"},
+            {"pattern", specs[0].pattern},
+            {"is_regex", specs[0].is_regex},
+            {"files_candidates", candidates.size()},
+            {"files_scanned", files_scanned.load()},
+            {"files_matched", a0.files_hit},
+            {"total_hits", a0.total_hits},
+            {"returned", files_only ? a0.matched_files.size() : a0.matches.size()},
+            {"truncated", a0.total_hits > max_total},
+            {"elapsed_ms", elapsed_ms},
+            {"items", files_only ? Json(a0.matched_files) : std::move(a0.matches)}
+        };
+        if (!raw_ev_path.empty()) out["raw_evidence_path"] = raw_ev_path;
+        return out;
+    }
+
+    Json by_pattern = Json::array();
+    int grand_hits = 0;
+    for (size_t pi = 0; pi < specs.size(); ++pi) {
+        auto& acc = accums[pi];
+        grand_hits += acc.total_hits;
+        Json entry = {
+            {"name", specs[pi].name},
+            {"pattern", specs[pi].pattern},
+            {"is_regex", specs[pi].is_regex},
+            {"files_matched", acc.files_hit},
+            {"total_hits", acc.total_hits},
+            {"truncated", acc.total_hits > max_total}
+        };
+        if (count_only) {
+            entry["returned"] = 0;
+        } else if (files_only) {
+            entry["returned"] = acc.matched_files.size();
+            entry["files"] = std::move(acc.matched_files);
+        } else {
+            entry["returned"] = acc.matches.size();
+            entry["items"] = std::move(acc.matches);
+        }
+        by_pattern.push_back(std::move(entry));
+    }
+    Json out = {
+        {"schema", "migratool.search_pattern/2"},
+        {"mode", "multi_pattern_single_pass"},
+        {"patterns_count", specs.size()},
+        {"single_pass_disk_reads", files_scanned.load()},
+        {"native_searches_consolidated", specs.size()},
         {"files_candidates", candidates.size()},
         {"files_scanned", files_scanned.load()},
-        {"files_matched", files_matched.load()},
-        {"returned", matches.size()},
-        {"truncated", total_matches.load() >= max_total},
+        {"grand_total_hits", grand_hits},
         {"elapsed_ms", elapsed_ms},
-        {"items", std::move(matches)}
+        {"results_by_pattern", std::move(by_pattern)}
     };
+    if (!raw_ev_path.empty()) out["raw_evidence_path"] = raw_ev_path;
+    return out;
 }
 
 } // namespace mt

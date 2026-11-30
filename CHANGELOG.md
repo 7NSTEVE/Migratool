@@ -1,5 +1,46 @@
 # Changelog
 
+## [3.2.0] - 2026-11-30 — Agent Acceleration, Native Telemetry Engine, WIC Visual Audit, Compact MCP & Watcher Hardening
+
+### Universal Streaming Agent Session Telemetry & Host Readiness (`include/migratool/session_telemetry.hpp`, `src/session_telemetry.cpp`, `tests/session_telemetry_tests.cpp`)
+- **Native C++23 Multi-Threaded JSONL Forensic Analyzer (`session_audit`)**: Streaming parser supporting **Codex**, **Claude Code**, and **Antigravity** session transcripts both with an active project (persisted in SQLite `session_telemetry_runs` with SHA-256 key caching) and projectlessly (`migratool-cli-0.3.exe agent session-audit` / MCP `session_audit`).
+- **Parallel Batch Engine & Consolidated Fleet Summary**: Multi-threaded batch `analyze` (up to 4 worker threads, largest-file-first scheduling, single SQLite commit transaction) sustaining **`135–164 MB/s`** (`3.71×` speedup over single-threaded parsing with exact numeric parity), returning consolidated `fleet_summary` rollups and cross-fork **Claude assistant message ID deduplication** (`fork_overlap_detected`).
+- **Codex Deep Execution & Quota Attribution**: Attributes real 5-hour quota percentage deltas across turn categories (`wait_or_sleep_only`, `exec_poll_only`, `code_edit_patch`, `exec_read_run_cmd`), parses both string and `input_text` array `custom_tool_call_output`/`function_call_output` payloads for non-zero `"exit_code"`, `"status":"rejected"`, `Warning: truncated output`, and `Script running with cell ID` yields, and tracks Codex `Get-Content`/`view_image`/`apply_patch` read taxonomy and reread rates.
+- **Automated Corpus Discovery & Sanitized Host Readiness (`action: "discover" | "host_readiness" | "compare" | "audit_instructions"`)**:
+  - `discover`: Auto-discovers Codex, Claude (separating `subagents/` logs by default), and Antigravity transcripts (automatically deduplicating sibling `transcript.jsonl` when `transcript_full.jsonl` exists) with optional parallel `analyze: true`.
+  - `host_readiness`: Strictly read-only, sanitized configuration audit across Codex TOML, Claude JSON/settings, Antigravity MCP config, and global instruction files (`AGENTS.md`, `CLAUDE.md`, `GEMINI.md`) — flags missing Migratool registrations, stale binary paths, non-core profiles, missing `--compact-wire`, duplicate MCP server names (`_` vs `-`), and oversized/duplicated instruction headings while never reading or emitting `env` secrets or tokens.
+  - `compare`: Empirical A/B evaluator with engineering verdict tiers (`REGRESSION`, `MARGINAL_LT_5PCT`, `MODEST_5_TO_15PCT`, `CONSIDERABLE_15_TO_30PCT`, `EXCELLENT_30_TO_50PCT`, `EXTRAORDINARY_GT_50PCT_VERIFY_PARITY`).
+  - `audit_instructions`: Detects duplicated Markdown headings, `>200`-line prompt bloat, and rules offloadable to deterministic Migratool tools.
+
+### Zero-Dependency Native Windows WIC Visual Audit (`include/migratool/visual_audit.hpp`, `src/visual_audit.cpp`)
+- **`visual_audit` & `read_bundle(images:[...])`**: Native Windows Imaging Component (`windowscodecs`) visual inspector with SHA-256 baseline fast-skip (`IDENTICAL_TO_BASELINE`), pixel-accurate diff counts and changed-region bounding boxes (`diff_bbox`), blank/uniform frame detection, and lossless Porcelain-styled N-up PNG contact-sheet generation (originals verified untouched by SHA-256).
+
+### Ultra-Compact MCP Profile, Wire Compression & Concurrent Read Expansion (`include/migratool/gateway.hpp`, `src/gateway.cpp`, `src/mcp.cpp`, `src/main.cpp`)
+- **`--profile core` (`12` Super-Tools, `3,844 B` / `~961 tok/turn`)**: Reduces `tools/list` schema overhead by **`-81.96%`** vs `--profile full` (`71` tools, `21,511 B`) and **`-52.87%`** vs `--profile agent-os` (`26` tools, `8,206 B`), while keeping `session_audit`, `visual_audit`, and `env_tools` available projectlessly.
+- **`--compact-wire` / `MIGRATOOL_MCP_COMPACT_WIRE=1`**: Omits duplicate `structuredContent` envelopes on JSON-RPC tool responses, cutting wire payload bytes by **`-47.65%`**.
+- **Progressive `bound()` Trimming & WAL Read Concurrency**: Expanded `is_read_only_mcp_tool()` to cover read-only coordinator, telemetry (`list`, `summary`, `compare`, `audit_instructions`, `host_readiness`, `discover` without `analyze`), and visual audit queries on the 4-wide WAL read pool; upgraded `bound()` to progressively trim `content` and `results_by_pattern` instead of dropping entire objects.
+
+### Surgical Super-Tool Acceleration & Win32 IOCP Supervision (`src/agent_supertools.cpp`, `src/file_toolkit.cpp`, `src/platform.cpp`, `src/watcher.cpp`, `CMakeLists.txt`)
+- **Single-Pass Multi-Pattern `search_pattern`**: Accepts `patterns[]` (up to 25 literal/regex queries evaluated in a single multi-threaded pass reading each file once), `count_only`, `files_only`, and lossless `preserve_raw_evidence` -> `raw_evidence_path` (`-90%` calls & disk reads, `-90.80%` wall-clock latency with identical hit parity).
+- **Session-Aware `read_bundle` & Post-Compaction `agent_wake`**:
+  - Added `session_read_cache` SQLite table (schema v2) with automatic LRU cap pruning (`session_cache_max_rows`, default 500), server-side `UNCHANGED_IN_SESSION` deduplication, compact unified `CHANGED_DIFF` deltas, `bundle_token_budget` with explicit `deferred_items`, brace/indent-aware symbol extraction supporting column-0 constructors & `Class::method`, multi-symbol single-read `items[].symbols[]`, and `SYMBOL_NOT_FOUND` guards (preventing accidental full-file dumps).
+  - Upgraded `agent_wake` with live dynamic `BM1` schema metrics (`core`/`agent-os`/`full`) and a post-compaction `working_set` recovery pack reporting live disk SHA-256 state (`UNCHANGED` / `MODIFIED_SINCE_LAST_READ`) and top symbols.
+- **Win32 IOCP Process Supervision & Parallel DAG `run_verified`**:
+  - Upgraded `run_process()` in `src/platform.cpp` from `Sleep(15)` busy-polling to Win32 `JOBOBJECT_ASSOCIATE_COMPLETION_PORT` (`JOB_OBJECT_MSG_ACTIVE_PROCESS_ZERO`) with explicit `WaitForSingleObject` before `GetExitCodeProcess`.
+  - Added multi-command parallel DAG execution (`commands[]` with `depends_on`, DFS cycle rejection `BATCH_RUN_DAG_CYCLE`, `stop_on_error`, top-level `failed_step_ids` and consolidated `errors[]`), MSVC linker (`LNK\d+`) + Ninja `FAILED:` error distillation, lossless `action: "get_raw_evidence"` log slicing, and explicit opt-in clean-tree `reuse_if_unchanged`.
+- **`IndexWatcher` Race Condition Fix (`src/watcher.cpp`)**: Suppressed stale kernel `ReadDirectoryChangesExW` events already captured by an in-flight `index_sync` when live disk `bytes` and `mtime` match `files`, eliminating spurious `dirty = 1` / `migration_percent = null` UI flickers and redundant re-syncs.
+- **Serialized Runtime DLL Staging (`CMakeLists.txt`)**: Consolidated runtime DLL copies into a single `mt_runtime_dlls` target to eliminate parallel Ninja file-lock collisions and linked `windowscodecs` into `migratool_core`.
+
+### Apple HIG Win32 GUI View 34 (`include/migratool/navigation.hpp`, `src/gui.cpp`, `src/scale_view.cpp`)
+- Added View 34 (**`Telemetría de agentes`**) under `Revisión` with diagnostic-first column ordering (`Agente`, `Sesión`, `Turnos`, `Llamadas`, `Compact.`, `Cuota 5h`, `Relectura`, `Sin edit.`, `Tok. in`, `Caché`, `Tok. out`, `Migratool`), compact human-readable token formatting (`K`/`M`/`B`) in table cells, calibrated column widths, and an exact-integer detail inspector.
+
+### Verification
+- Clean MSVC 14.44 C++23 + Ninja + `.NET 10` Release build (`0` errors, `0` warnings).
+- **24/24 CTest suites passing (100%, `465.64 s`)**, including new suite `#24 session_telemetry_and_acceleration` (`182` checks covering positive, negative, privacy/sanitization, WIC visual diff, live MCP stdio `--profile core --compact-wire`, parallel vs serial parity, and LRU cache pruning) and `3/3` consecutive `live_sync` determinism runs.
+- Empirical A/B benchmarks verified with exact output parity: `-81.96%` MCP schema bytes (`core` vs `full`), `-47.65%` MCP wire bytes (`--compact-wire`), `-90.0%` calls / `-90.80%` latency on 10-pattern search, `-95.51%` payload bytes on 2-round `read_bundle` symbol+cache, `-75.80%` image bytes on 10-image WIC contact sheet, and `3.71×` parallel speedup (`163.97 MB/s`) on 1.20 GB of real transcripts.
+
+---
+
 ## [3.1.0] - 2026-11-22 — Multi-Agent Coordinator, Continuous Incremental Technical Audit Engine & P0/P1 Security Hardening
 
 ### Modular Continuous Incremental Technical Audit & Anti-Hallucination Engine (`REQ-AUDIT-001`..`REQ-AUDIT-004`, `code_audit`)

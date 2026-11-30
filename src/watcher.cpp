@@ -375,20 +375,41 @@ struct IndexWatcher::Impl {
                     }
 
                     if (!legacy_events.empty()) {
-                        db.begin();
-                        try {
-                            for (const auto& [path, action] : legacy_events) {
-                                db.exec("INSERT INTO dirty_paths(root,path,action,at)VALUES(?,?,?,?)ON CONFLICT(root,path)DO UPDATE SET action=excluded.action,at=excluded.at",
-                                        {w->root, path, action, now()});
+                        std::vector<std::pair<std::string, DWORD>> effective_events;
+                        effective_events.reserve(legacy_events.size());
+                        for (const auto& [path, action] : legacy_events) {
+                            // Suppress stale kernel events already captured by a just-completed index_sync
+                            if (!all_metadata && (action == FILE_ACTION_MODIFIED || action == FILE_ACTION_ADDED || action == FILE_ACTION_RENAMED_NEW_NAME)) {
+                                WIN32_FILE_ATTRIBUTE_DATA fad{};
+                                const fs::path full_p = w->base / wide(path);
+                                if (GetFileAttributesExW(native_path(full_p).c_str(), GetFileExInfoStandard, &fad) &&
+                                    (fad.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0) {
+                                    const int64_t disk_bytes = static_cast<int64_t>((static_cast<uint64_t>(fad.nFileSizeHigh) << 32) | fad.nFileSizeLow);
+                                    const int64_t disk_mtime = static_cast<int64_t>((static_cast<uint64_t>(fad.ftLastWriteTime.dwHighDateTime) << 32) | fad.ftLastWriteTime.dwLowDateTime);
+                                    if (db.integer("SELECT EXISTS(SELECT 1 FROM files WHERE root=? AND path=? AND deleted=0 AND bytes=? AND mtime=?)",
+                                                   {w->root, path, disk_bytes, disk_mtime}) != 0) {
+                                        continue;
+                                    }
+                                }
                             }
-                            db.exec("INSERT INTO meta VALUES('dirty','1')ON CONFLICT(key)DO UPDATE SET value='1'");
-                            db.change("watcher", "filesystem_dirty", {{"root", w->root}, {"events", legacy_events.size()}});
-                            db.commit();
-                        } catch (...) {
-                            db.rollback();
-                            throw;
+                            effective_events.emplace_back(path, action);
                         }
-                        changed = true;
+                        if (!effective_events.empty()) {
+                            db.begin();
+                            try {
+                                for (const auto& [path, action] : effective_events) {
+                                    db.exec("INSERT INTO dirty_paths(root,path,action,at)VALUES(?,?,?,?)ON CONFLICT(root,path)DO UPDATE SET action=excluded.action,at=excluded.at",
+                                            {w->root, path, action, now()});
+                                }
+                                db.exec("INSERT INTO meta VALUES('dirty','1')ON CONFLICT(key)DO UPDATE SET value='1'");
+                                db.change("watcher", "filesystem_dirty", {{"root", w->root}, {"events", effective_events.size()}});
+                                db.commit();
+                            } catch (...) {
+                                db.rollback();
+                                throw;
+                            }
+                            changed = true;
+                        }
                     }
                     db.try_aux_write("UPDATE watchers SET last_event=? WHERE id=?", {now(), w->id});
                 }

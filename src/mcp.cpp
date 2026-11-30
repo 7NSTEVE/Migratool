@@ -4,6 +4,8 @@
 #include "migratool/workspace_registry.hpp"
 #include "migratool/lsp_client.hpp"
 #include "migratool/env_registry.hpp"
+#include "migratool/session_telemetry.hpp"
+#include "migratool/visual_audit.hpp"
 #include <atomic>
 #include <condition_variable>
 #include <iostream>
@@ -26,9 +28,37 @@ bool is_read_only_mcp_tool(const std::string& name, const Json& args) {
         "changes_since", "statistics", "connections", "get_task_context",
         "query_workspace", "job_status",
         "get_diagnostics", "find_implementations", "find_declaration",
-        "delta_since", "repo_map", "read_bundle", "impact_analysis", "path_history", "git_intel"
+        "delta_since", "repo_map", "impact_analysis", "path_history", "git_intel",
+        "project_resume", "discover_replicas", "project_health"
     };
     if (ro_tools.contains(name)) return true;
+    if (name == "read_bundle") {
+        // read_bundle only writes when session_id/dedup_session caches snapshots into SQLite
+        return !args.contains("session_id") && !args.value("dedup_session", false);
+    }
+    if (name == "storage_audit") {
+        return !args.value("execute", false);
+    }
+    if (name == "worktree_inventory") {
+        std::string act = args.value("action", args.value("op", "list"));
+        return act == "list" || act == "get" || act == "audit" || act == "summary";
+    }
+    if (name == "build_canonical") {
+        std::string act = args.value("action", args.value("op", "list"));
+        return act == "list" || act == "get" || act == "verify";
+    }
+    if (name == "code_audit") {
+        std::string act = args.value("action", args.value("op", "summary"));
+        return act == "status" || act == "summary" || act == "file_report" || act == "search" || act == "verify_claim" || act == "gate_check";
+    }
+    if (name == "session_audit") {
+        std::string act = args.value("action", args.value("op", "analyze"));
+        if (act == "discover") return !args.value("analyze", false);
+        return act == "list" || act == "summary" || act == "audit_instructions" || act == "compare" || act == "host_readiness";
+    }
+    if (name == "visual_audit") {
+        return !args.contains("contact_sheet_out");
+    }
     if (name == "env_tools") {
         std::string act = args.value("action", args.value("op", "summary"));
         return act == "summary" || act == "query" || act == "doctor" || act == "export_md";
@@ -47,7 +77,8 @@ bool is_read_only_mcp_tool(const std::string& name, const Json& args) {
         return act == "inbox" || act == "snapshot_diff";
     }
     if (name == "run_verified") {
-        return args.value("action", "run") == "select_tests";
+        std::string act = args.value("action", "run");
+        return act == "select_tests" || act == "get_raw_evidence";
     }
     if (name == "find_duplicates") {
         // Read-only only when persist_cache is disabled; default writes to fs_hashes
@@ -73,10 +104,16 @@ bool is_read_only_mcp_tool(const std::string& name, const Json& args) {
 } // namespace
 
 int mcp_server(const Project& initial_project) {
-    return mcp_server(std::optional<Project>(initial_project), "full");
+    return mcp_server(std::optional<Project>(initial_project), "full", false);
 }
 
-int mcp_server(const std::optional<Project>& initial_project, const std::string& profile) {
+int mcp_server(const std::optional<Project>& initial_project, const std::string& profile, bool compact_wire) {
+    if (!compact_wire) {
+        wchar_t cw_buf[16]{};
+        if (GetEnvironmentVariableW(L"MIGRATOOL_MCP_COMPACT_WIRE", cw_buf, 16) > 0 && wcscmp(cw_buf, L"1") == 0) {
+            compact_wire = true;
+        }
+    }
     // MCP stdio: negociación explícita + modo projectless opcional + pool concurrente de lecturas WAL (hasta 4 simultáneas).
     const std::set<std::string> supported = {"2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25"};
     std::mutex output_mutex, state_mutex;
@@ -213,10 +250,10 @@ int mcp_server(const std::optional<Project>& initial_project, const std::string&
                     {"capabilities", {{"tools", {{"listChanged", false}}}}},
                     {"serverInfo", {{"name", "migratool"}, {"version", build_identity()["version"]}}},
                     {"instructions",
-                     "Migratool v3.1.0 — AI Agent Project OS & Multi-Agent Worktree/Build/Audit Coordinator (Worktrees 4 estados IMPLEMENTED..DELIVERED + Integración git merge-tree + Manifiestos Inmutables + Auditoría Técnica Incremental libclang + Continuidad de Sesiones 7 etapas + Libro Mayor Epistémico + Docs Hub + Linaje FRN + Inventario Host D:\\DevTools + Ultra-Escala 6M+ archivos + Organización Transaccional WAL + LSP + Migraciones). "
-                     "Flujo recomendado: agent_wake / project_resume (verificación viva disco/Git, worktrees, pendings y alertas) -> repo_map / read_bundle -> batch_edit (7 etapas PREPARED..COMMITTED con snapshot) -> run_verified -> code_audit(gate_check/verify_claim) -> integrate_ready / build_canonical. "
-                     "Perfiles MCP: --profile agent-os y --profile full. "
-                     "env_tools funciona con o sin proyecto activo. Lecturas concurrentes habilitadas (hasta 4 en paralelo sobre SQLite WAL)."}
+                     "Migratool v3.1.0 — AI Agent Project OS, Multi-Agent Coordinator & Empirical Telemetry Engine. "
+                     "Flujo recomendado: agent_wake(include_working_set:true) -> repo_map / read_bundle(session_id, symbol, images) / search_pattern(patterns[]) -> batch_edit -> run_verified(commands[] / get_raw_evidence) -> code_audit -> session_audit(analyze/compare/audit_instructions). "
+                     "Perfiles MCP: --profile core (12 supertools, <3.5 KB / <900 tok), --profile agent-os, --profile full; --compact-wire omite structuredContent duplicado. "
+                     "env_tools, session_audit y visual_audit funcionan con o sin proyecto activo. Lecturas concurrentes WAL habilitadas (hasta 4 en paralelo)."}
                 });
                 continue;
             }
@@ -227,7 +264,7 @@ int mcp_server(const std::optional<Project>& initial_project, const std::string&
             if (method != "tools/call") { error(id, -32601, "Método no implementado: " + method); continue; }
 
             auto name = params.at("name").get<std::string>();
-            bool known = false;
+            bool known = (name == "visual_audit");
             for (const auto& tool : agent_tools("full")) if (tool["name"] == name) { known = true; break; }
             if (!known) { error(id, -32602, "Herramienta desconocida: " + name); continue; }
 
@@ -308,6 +345,10 @@ int mcp_server(const std::optional<Project>& initial_project, const std::string&
                                 result = tool_query_workspace(arguments, [](const std::string& m) { std::cerr << m << '\n'; }, token.get());
                             } else if (name == "env_tools" && default_project_snapshot.empty() && !arguments.contains("project")) {
                                 result = tool_env_tools(std::nullopt, arguments);
+                            } else if (name == "session_audit" && default_project_snapshot.empty() && !arguments.contains("project")) {
+                                result = tool_session_audit(std::nullopt, nullptr, arguments, token.get());
+                            } else if (name == "visual_audit" && default_project_snapshot.empty() && !arguments.contains("project")) {
+                                result = tool_visual_audit(std::nullopt, nullptr, arguments, token.get());
                             } else {
                                 fs::path selected = default_project_snapshot;
                                 if (arguments.contains("project")) {
@@ -331,7 +372,7 @@ int mcp_server(const std::optional<Project>& initial_project, const std::string&
                             if (!token->requested) {
                                 const auto payload = result.dump(-1, ' ', false, Json::error_handler_t::replace);
                                 Json answer = {{"content", Json::array({{{"type", "text"}, {"text", payload}}})}, {"isError", false}};
-                                if (protocol == "2025-06-18" || protocol == "2025-11-25") answer["structuredContent"] = result;
+                                if (!compact_wire && (protocol == "2025-06-18" || protocol == "2025-11-25")) answer["structuredContent"] = result;
                                 response(id, answer);
                             }
                         } catch (const std::exception& e) {

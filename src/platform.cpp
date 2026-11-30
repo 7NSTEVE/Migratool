@@ -502,6 +502,14 @@ Json run_process(const std::vector<std::string>& argv, const fs::path& cwd, cons
     JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits{};
     limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
     if (!job.h || !SetInformationJobObject(job.h, JobObjectExtendedLimitInformation, &limits, sizeof(limits))) throw error("No se pudo crear trabajo aislado");
+    Handle iocp(CreateIoCompletionPort(INVALID_HANDLE_VALUE, nullptr, 0, 1));
+    bool iocp_attached = false;
+    if (iocp.h) {
+        JOBOBJECT_ASSOCIATE_COMPLETION_PORT assoc{};
+        assoc.CompletionKey = job.h;
+        assoc.CompletionPort = iocp.h;
+        iocp_attached = SetInformationJobObject(job.h, JobObjectAssociateCompletionPortInformation, &assoc, sizeof(assoc)) != FALSE;
+    }
     STARTUPINFOW si{sizeof(si)};
     si.dwFlags = STARTF_USESTDHANDLES; si.hStdInput = in.h; si.hStdOutput = out.h; si.hStdError = err.h;
     PROCESS_INFORMATION pi{};
@@ -515,6 +523,17 @@ Json run_process(const std::vector<std::string>& argv, const fs::path& cwd, cons
     const auto tick = GetTickCount64();
     bool timed_out = false, cancelled = false, overflow = false;
     for (;;) {
+        if (iocp_attached) {
+            DWORD msg_id = 0;
+            ULONG_PTR comp_key = 0;
+            LPOVERLAPPED ov = nullptr;
+            const DWORD wait_slice = static_cast<DWORD>(std::min<ULONGLONG>(50ULL, std::max<ULONGLONG>(5ULL, timeout_ms / 4 + 1)));
+            if (GetQueuedCompletionStatus(iocp.h, &msg_id, &comp_key, &ov, wait_slice)) {
+                if (comp_key == reinterpret_cast<ULONG_PTR>(job.h) && msg_id == JOB_OBJECT_MSG_ACTIVE_PROCESS_ZERO) {
+                    break;
+                }
+            }
+        }
         JOBOBJECT_BASIC_ACCOUNTING_INFORMATION accounting{};
         if (!QueryInformationJobObject(job.h, JobObjectBasicAccountingInformation, &accounting, sizeof(accounting), nullptr)) throw error("No se pudo observar el proceso");
         if (!accounting.ActiveProcesses) break;
@@ -528,8 +547,9 @@ Json run_process(const std::vector<std::string>& argv, const fs::path& cwd, cons
             WaitForSingleObject(process.h, 5000);
             break;
         }
-        Sleep(15);
+        if (!iocp_attached) Sleep(15);
     }
+    WaitForSingleObject(process.h, 5000);
     DWORD code = 0; GetExitCodeProcess(process.h, &code);
     FlushFileBuffers(out.h); FlushFileBuffers(err.h);
     Json result = {{"argv",argv},{"cwd",path_text(cwd)},{"started",started},{"finished",now()},

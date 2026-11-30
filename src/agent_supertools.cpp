@@ -8,13 +8,17 @@
 #include "migratool/path_lineage.hpp"
 #include "migratool/workstream.hpp"
 #include "migratool/multiagent_coordinator.hpp"
+#include "migratool/session_telemetry.hpp"
+#include "migratool/visual_audit.hpp"
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <mutex>
 #include <regex>
 #include <set>
 #include <sstream>
 #include <stdexcept>
+#include <thread>
 #include <unordered_map>
 #include <unordered_set>
 
@@ -53,17 +57,44 @@ fs::path resolve_project_file_st(const Project& p, const std::string& raw_rel) {
     return p.resolve_confined(norm, false, nullptr, nullptr, false, false);
 }
 
+std::string build_compact_unified_diff(const std::vector<std::string>& old_l,
+                                       const std::vector<std::string>& new_l,
+                                       int ctx = 2) {
+    size_t pref = 0;
+    const size_t min_sz = std::min(old_l.size(), new_l.size());
+    while (pref < min_sz && old_l[pref] == new_l[pref]) ++pref;
+    size_t suf = 0;
+    while (suf < (min_sz - pref) && old_l[old_l.size() - 1 - suf] == new_l[new_l.size() - 1 - suf]) ++suf;
+
+    const size_t old_mid_end = old_l.size() - suf;
+    const size_t new_mid_end = new_l.size() - suf;
+    if (pref == old_mid_end && pref == new_mid_end) return "";
+
+    const size_t h_old_start = (pref > static_cast<size_t>(ctx)) ? (pref - static_cast<size_t>(ctx)) : 0;
+    const size_t h_old_end = std::min(old_l.size(), old_mid_end + static_cast<size_t>(ctx));
+    const size_t h_new_end = std::min(new_l.size(), new_mid_end + static_cast<size_t>(ctx));
+
+    std::ostringstream oss;
+    oss << "@@ -" << (h_old_start + 1) << "," << (h_old_end - h_old_start)
+        << " +" << (h_old_start + 1) << "," << (h_new_end - h_old_start) << " @@\n";
+    for (size_t i = h_old_start; i < pref; ++i) oss << ' ' << old_l[i] << '\n';
+    for (size_t i = pref; i < old_mid_end; ++i) oss << '-' << old_l[i] << '\n';
+    for (size_t i = pref; i < new_mid_end; ++i) oss << '+' << new_l[i] << '\n';
+    for (size_t i = old_mid_end; i < h_old_end; ++i) oss << ' ' << old_l[i] << '\n';
+    return oss.str();
+}
+
 } // namespace
 
 void runs_telemetry_schema(Database& db) {
     workstream_schema(db);
     knowledge_schema(db);
     docs_hub_schema(db);
-    if (db.integer("SELECT COUNT(*) FROM meta WHERE key='runs_telemetry_schema' AND value='1'") != 0) return;
+    if (db.integer("SELECT COUNT(*) FROM meta WHERE key='runs_telemetry_schema' AND value='2'") != 0) return;
     const bool need_tx = (sqlite3_get_autocommit(db.native_handle()) != 0);
     if (need_tx) db.begin();
     try {
-        if (db.integer("SELECT COUNT(*) FROM meta WHERE key='runs_telemetry_schema' AND value='1'") == 0) {
+        if (db.integer("SELECT COUNT(*) FROM meta WHERE key='runs_telemetry_schema' AND value='2'") == 0) {
             char* err = nullptr;
             const char* sql = R"sql(
 CREATE TABLE IF NOT EXISTS verified_runs (
@@ -119,13 +150,26 @@ CREATE TABLE IF NOT EXISTS efficiency_telemetry (
   duration_ms             INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS idx_efficiency_telemetry_at ON efficiency_telemetry(id DESC);
+
+CREATE TABLE IF NOT EXISTS session_read_cache (
+  session_key    TEXT NOT NULL,
+  rel_path       TEXT NOT NULL,
+  slice_key      TEXT NOT NULL,
+  sha256         TEXT NOT NULL,
+  frn            INTEGER NOT NULL DEFAULT 0,
+  total_lines    INTEGER NOT NULL DEFAULT 0,
+  cached_at      TEXT NOT NULL,
+  snapshot_text  TEXT NOT NULL DEFAULT '',
+  PRIMARY KEY(session_key, rel_path, slice_key)
+);
+CREATE INDEX IF NOT EXISTS idx_session_read_cache_at ON session_read_cache(cached_at DESC);
 )sql";
             if (sqlite3_exec(db.native_handle(), sql, nullptr, nullptr, &err) != SQLITE_OK) {
                 std::string msg = err ? err : sqlite3_errmsg(db.native_handle());
                 if (err) sqlite3_free(err);
                 throw std::runtime_error(msg);
             }
-            db.exec("INSERT OR REPLACE INTO meta(key,value) VALUES('runs_telemetry_schema','1')");
+            db.exec("INSERT OR REPLACE INTO meta(key,value) VALUES('runs_telemetry_schema','2')");
         }
         if (need_tx) db.commit();
     } catch (...) {
@@ -329,6 +373,10 @@ Json select_affected_tests(const Project& p, Database& db, const std::vector<std
             targets.insert("code_audit_tests");
             suites.insert("code_audit");
         }
+        if (low.find("session_telemetry") != std::string::npos || low.find("visual_audit") != std::string::npos) {
+            targets.insert("session_telemetry_tests");
+            suites.insert("session_telemetry_and_acceleration");
+        }
     }
 
     if (suites.empty() && !target_to_suite.empty()) {
@@ -433,13 +481,69 @@ Json tool_agent_wake(const Project& p, Database& db, const Json& args) {
     Json bm6_val = (ops_total > 0) ? Json(100.0 * static_cast<double>(ops_committed) / static_cast<double>(ops_total)) : Json(nullptr);
 
     ensure_multiagent_coordinator_schema(db);
+    session_telemetry_schema(db);
     const int64_t wt_total = db.integer("SELECT COUNT(*) FROM agent_worktrees_catalog");
     const int64_t wt_unintegrated = db.integer(
         "SELECT COUNT(*) FROM agent_worktrees_catalog WHERE is_mandatory=1 AND excluded_by='' AND lifecycle_state IN('IMPLEMENTED','CONFIRMED')");
     const int64_t bld_total = db.integer("SELECT COUNT(*) FROM build_manifests");
+    const int64_t tel_runs = db.integer("SELECT COUNT(*) FROM session_telemetry_runs");
+
+    // Post-compaction working_set recovery pack: live disk SHA-256 status + key symbols for hot files
+    Json working_set = Json::array();
+    if (args.value("include_working_set", true)) {
+        const std::string ws_session = args.value("session_id", "");
+        std::set<std::string> seen_ws_paths;
+        auto push_ws_file = [&](const std::string& rel, const std::string& cached_sha, const std::string& source_kind) {
+            if (rel.empty() || !seen_ws_paths.insert(rel).second || working_set.size() >= 15) return;
+            std::string disk_state = "UNKNOWN";
+            std::string cur_sha;
+            int64_t disk_bytes = 0;
+            try {
+                const fs::path abs = resolve_project_file_st(p, rel);
+                std::error_code ec;
+                if (!fs::is_regular_file(native_path(abs), ec)) {
+                    disk_state = "DELETED_OR_MOVED";
+                } else {
+                    disk_bytes = static_cast<int64_t>(fs::file_size(native_path(abs), ec));
+                    cur_sha = hash_file(abs);
+                    if (!cached_sha.empty()) disk_state = (cur_sha == cached_sha) ? "UNCHANGED" : "MODIFIED_SINCE_LAST_READ";
+                    else disk_state = "PRESENT";
+                }
+            } catch (...) {
+                disk_state = "OUTSIDE_OR_UNAVAILABLE";
+            }
+            Json syms = Json::array();
+            auto srows = db.query(
+                "SELECT s.name FROM symbols s JOIN files f ON f.id=s.file_id "
+                "WHERE f.path=? COLLATE NOCASE AND s.active=1 AND f.deleted=0 ORDER BY s.line LIMIT 8",
+                {rel});
+            for (const auto& sr : srows) syms.push_back(sr["name"]);
+            working_set.push_back({
+                {"path", rel},
+                {"source", source_kind},
+                {"disk_state", disk_state},
+                {"sha256", cur_sha},
+                {"bytes", disk_bytes},
+                {"top_symbols", std::move(syms)}
+            });
+        };
+        if (!ws_session.empty()) {
+            auto crows = db.query("SELECT rel_path, sha256 FROM session_read_cache WHERE session_key=? ORDER BY cached_at DESC LIMIT 15", {ws_session});
+            for (const auto& cr : crows) push_ws_file(cr["rel_path"].get<std::string>(), cr["sha256"].get<std::string>(), "session_read_cache");
+        } else {
+            auto crows = db.query("SELECT rel_path, sha256 FROM session_read_cache ORDER BY cached_at DESC LIMIT 10");
+            for (const auto& cr : crows) push_ws_file(cr["rel_path"].get<std::string>(), cr["sha256"].get<std::string>(), "session_read_cache");
+        }
+        for (const auto& ff : focus_files) push_ws_file(norm_rel_st(ff), "", "workstream_focus");
+    }
+
+    // Dynamic real BM1 measurements (never hardcoded stale constants)
+    const size_t bm1_core_bytes = agent_tools("core").dump().size();
+    const size_t bm1_aos_bytes = agent_tools("agent-os").dump().size();
+    const size_t bm1_full_bytes = agent_tools("full").dump().size();
 
     const auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
-    record_efficiency(db, "agent_wake", args.value("profile", "agent-os"), actor, 8800, 120, 1800, 6, 0, 4800, 900, elapsed_ms);
+    record_efficiency(db, "agent_wake", args.value("profile", "core"), actor, static_cast<int64_t>(bm1_core_bytes), 120, 1800, 6, 0, 4800, 900, elapsed_ms);
 
     return {
         {"schema", "migratool.agent_wake/1"},
@@ -451,18 +555,24 @@ Json tool_agent_wake(const Project& p, Database& db, const Json& args) {
         {"git", std::move(git_sum)},
         {"tree_freshness", std::move(roots)},
         {"workstreams", std::move(ws_reconcile)},
+        {"working_set", std::move(working_set)},
         {"multiagent_coordination", {
             {"registered_worktrees_count", wt_total},
             {"unintegrated_mandatory_worktrees_count", wt_unintegrated},
-            {"recorded_builds_count", bld_total}
+            {"recorded_builds_count", bld_total},
+            {"audited_agent_sessions_count", tel_runs}
         }},
         {"knowledge_alerts", kn_warn.value("items", Json::array())},
         {"task_dag", std::move(dag)},
         {"inbox_messages", std::move(inbox)},
         {"recent_verified_runs", std::move(runs)},
         {"benchmark_metrics", {
-            {"BM1_schema_tokens_per_turn_agent_os", 2050},
-            {"BM1_schema_tokens_per_turn_full", 5375},
+            {"BM1_schema_bytes_core", bm1_core_bytes},
+            {"BM1_schema_tokens_per_turn_core", bm1_core_bytes / 4},
+            {"BM1_schema_bytes_agent_os", bm1_aos_bytes},
+            {"BM1_schema_tokens_per_turn_agent_os", bm1_aos_bytes / 4},
+            {"BM1_schema_bytes_full", bm1_full_bytes},
+            {"BM1_schema_tokens_per_turn_full", bm1_full_bytes / 4},
             {"BM2_total_task_tokens_returned", tok_returned},
             {"BM2_total_tokens_saved_est", tok_saved},
             {"BM3_supertool_calls_recorded", total_calls + 1},
@@ -693,24 +803,203 @@ Json tool_repo_map(const Project& p, Database& db, const Json& args) {
 Json tool_read_bundle(const Project& p, Database& db, const Json& args) {
     const auto t0 = std::chrono::steady_clock::now();
     runs_telemetry_schema(db);
+
+    // Visual inspection delegation (WIC native contact sheet + baseline diff, zero external deps)
+    if (args.contains("images") || args.value("visual_mode", false)) {
+        return tool_visual_audit(std::optional<Project>(p), &db, args, nullptr);
+    }
+
     Json req_items = Json::array();
     if (args.contains("items") && args["items"].is_array()) req_items = args["items"];
     else if (args.contains("paths") && args["paths"].is_array()) req_items = args["paths"];
     else if (args.contains("files") && args["files"].is_array()) req_items = args["files"];
-    if (req_items.empty()) throw std::runtime_error("read_bundle requiere items o paths");
+    if (req_items.empty()) throw std::runtime_error("read_bundle requiere items, paths o images");
     if (req_items.size() > 25) throw std::runtime_error("read_bundle soporta hasta 25 elementos por llamada");
 
+    const std::string session_id = args.value("session_id", args.value("dedup_session", false) ? ("actor:" + args.value("actor", "agent")) : "");
+    const bool use_session_cache = !session_id.empty();
+    const bool force_full_global = args.value("force_full", false);
+    const bool diff_if_changed_global = args.value("diff_if_changed", use_session_cache);
+    const bool with_line_numbers_global = args.value("with_line_numbers", false);
+    const int bundle_token_budget = args.value("bundle_token_budget", 0);
+    const size_t max_bundle_chars = (bundle_token_budget > 0) ? static_cast<size_t>(bundle_token_budget) * 4 : 0;
+
     Json results = Json::array();
+    Json deferred_paths = Json::array();
     std::vector<std::string> read_rels;
     std::vector<uint64_t> read_frns;
     int skipped_by_sha = 0;
+    int skipped_by_session = 0;
+    int returned_as_diff = 0;
     int tokens_raw = 0;
     int tokens_returned = 0;
+    size_t bundle_chars_used = 0;
+
+    auto resolve_symbol_range = [&](const fs::path& abs, const std::string& rel, const std::string& sym,
+                                    const std::vector<std::string>& lines, int total_lines, int ctx_lines,
+                                    int& out_sl, int& out_el) -> bool {
+        auto srows = db.query(
+            "SELECT s.line, s.data FROM symbols s JOIN files f ON f.id=s.file_id "
+            "WHERE (f.path=? COLLATE NOCASE OR f.absolute_path=? COLLATE NOCASE) AND s.active=1 AND f.deleted=0 "
+            "AND (s.name=? OR s.qualified_name=? OR s.qualified_name LIKE ?) ORDER BY s.line LIMIT 1",
+            {rel, path_text(abs), sym, sym, "%::" + sym});
+        if (!srows.empty()) {
+            const int sl = std::max(1, srows[0]["line"].get<int>());
+            int el = std::min(total_lines, sl + 60);
+            auto sdata = Json::parse(srows[0]["data"].get<std::string>(), nullptr, false);
+            if (sdata.is_object() && sdata.contains("end_line") && sdata["end_line"].is_number_integer()) {
+                el = std::clamp(sdata["end_line"].get<int>(), sl, total_lines);
+            }
+            out_sl = std::max(1, sl - ctx_lines);
+            out_el = std::min(total_lines, el + ctx_lines);
+            return true;
+        }
+        auto ast = syntactic_ast_scan_file(abs, language(abs));
+        if (ast.is_object() && ast.contains("symbols") && ast["symbols"].is_array()) {
+            for (const auto& s : ast["symbols"]) {
+                if (!s.is_object()) continue;
+                const std::string nm = s.value("name", "");
+                const std::string qn = s.value("qualified_name", nm);
+                if (nm == sym || qn == sym || qn.ends_with("::" + sym) || qn.ends_with("." + sym)) {
+                    const int sl = std::max(1, s.value("line", 1));
+                    const int el = std::clamp(s.value("end_line", sl + 50), sl, total_lines);
+                    out_sl = std::max(1, sl - ctx_lines);
+                    out_el = std::min(total_lines, el + ctx_lines);
+                    return true;
+                }
+            }
+        }
+        // Brace/indent-aware source definition fallback for C/C++/C#/JS/TS/Rust/Go/Java/Python
+        auto is_id_char = [](char c) {
+            unsigned char u = static_cast<unsigned char>(c);
+            return std::isalnum(u) || c == '_';
+        };
+        auto is_control_kw = [](std::string_view w) {
+            return w == "if" || w == "for" || w == "while" || w == "switch" || w == "catch" || w == "return" || w == "sizeof" || w == "decltype";
+        };
+        const std::string ext = lower_st(abs.extension().string());
+        const bool is_py = (ext == ".py");
+        std::vector<std::string> search_syms = {sym};
+        if (const size_t cc = sym.rfind("::"); cc != std::string::npos && cc + 2 < sym.size()) {
+            search_syms.push_back(sym.substr(cc + 2));
+        }
+        for (const auto& target_sym : search_syms) {
+            if (is_control_kw(target_sym)) continue;
+            for (int i = 0; i < total_lines; ++i) {
+                const std::string& ln = lines[static_cast<size_t>(i)];
+                size_t first_nb = ln.find_first_not_of(" \t");
+                if (first_nb == std::string::npos) continue;
+                if (ln.compare(first_nb, 2, "//") == 0 || ln.compare(first_nb, 2, "/*") == 0 || ln[first_nb] == '*') continue;
+                size_t pos = 0;
+                bool def_hit = false;
+                while ((pos = ln.find(target_sym, pos)) != std::string::npos) {
+                    const bool left_ok = (pos == 0) || !is_id_char(ln[pos - 1]);
+                    const size_t after = pos + target_sym.size();
+                    const bool right_ok = (after >= ln.size()) || !is_id_char(ln[after]);
+                    if (left_ok && right_ok) {
+                        if (is_py) {
+                            const std::string head = ln.substr(first_nb, pos - first_nb);
+                            if (head == "def " || head == "async def " || head == "class ") { def_hit = true; break; }
+                        } else {
+                            size_t j = after;
+                            while (j < ln.size() && (ln[j] == ' ' || ln[j] == '\t')) ++j;
+                            const bool preceded_by_member = (pos > 0 && ln[pos - 1] == '.') ||
+                                                            (pos >= 2 && ln[pos - 2] == '-' && ln[pos - 1] == '>');
+                            const bool preceded_by_return = (pos >= first_nb + 7 && ln.compare(first_nb, 7, "return ") == 0);
+                            const bool starts_at_indent = (pos == first_nb) || (pos == first_nb + 1 && ln[first_nb] == '~');
+                            const bool is_fn = (j < ln.size() && ln[j] == '(' && !preceded_by_member && !preceded_by_return &&
+                                                (pos > first_nb || starts_at_indent));
+                            const bool is_type = (ln.find("class ") != std::string::npos || ln.find("struct ") != std::string::npos || ln.find("enum ") != std::string::npos);
+                            if (is_fn || is_type) {
+                                // Verify a '{' appears on this line or within next 8 signature lines before any ';'
+                                bool found_brace = false;
+                                int paren_depth = 0;
+                                for (int k = i; k < std::min(total_lines, i + 9) && !found_brace; ++k) {
+                                    const std::string& sln = lines[static_cast<size_t>(k)];
+                                    size_t st = (k == i) ? after : 0;
+                                    bool in_str = false; char qch = 0;
+                                    for (size_t c = st; c < sln.size(); ++c) {
+                                        char ch = sln[c];
+                                        if (in_str) { if (ch == '\\' && c + 1 < sln.size()) ++c; else if (ch == qch) in_str = false; continue; }
+                                        if (ch == '/' && c + 1 < sln.size() && sln[c + 1] == '/') break;
+                                        if (ch == '"' || ch == '\'') { in_str = true; qch = ch; continue; }
+                                        if (ch == '(') ++paren_depth;
+                                        else if (ch == ')' && paren_depth > 0) --paren_depth;
+                                        else if (ch == '{' && paren_depth == 0) { found_brace = true; break; }
+                                        else if (ch == ';' && paren_depth == 0) { k = total_lines; break; }
+                                    }
+                                }
+                                if (found_brace) { def_hit = true; break; }
+                            }
+                        }
+                    }
+                    pos += target_sym.size();
+                }
+                if (!def_hit) continue;
+                const int sl = i + 1;
+                int el = sl;
+                if (is_py) {
+                    for (int k = i + 1; k < total_lines; ++k) {
+                        const size_t nb = lines[static_cast<size_t>(k)].find_first_not_of(" \t");
+                        if (nb == std::string::npos || lines[static_cast<size_t>(k)][nb] == '#') continue;
+                        if (nb <= first_nb) break;
+                        el = k + 1;
+                    }
+                } else {
+                    int depth = 0;
+                    bool started = false;
+                    bool in_block_comment = false;
+                    for (int k = i; k < total_lines; ++k) {
+                        const std::string& sln = lines[static_cast<size_t>(k)];
+                        bool in_str = false; char qch = 0;
+                        for (size_t c = 0; c < sln.size(); ++c) {
+                            char ch = sln[c];
+                            if (in_block_comment) {
+                                if (ch == '*' && c + 1 < sln.size() && sln[c + 1] == '/') { in_block_comment = false; ++c; }
+                                continue;
+                            }
+                            if (in_str) { if (ch == '\\' && c + 1 < sln.size()) ++c; else if (ch == qch) in_str = false; continue; }
+                            if (ch == '/' && c + 1 < sln.size() && sln[c + 1] == '/') break;
+                            if (ch == '/' && c + 1 < sln.size() && sln[c + 1] == '*') { in_block_comment = true; ++c; continue; }
+                            if (ch == '"' || ch == '\'') { in_str = true; qch = ch; continue; }
+                            if (ch == '{') { ++depth; started = true; }
+                            else if (ch == '}' && started) { --depth; if (depth == 0) { el = k + 1; k = total_lines; break; } }
+                        }
+                        if (k < total_lines) el = k + 1;
+                    }
+                }
+                out_sl = std::max(1, sl - ctx_lines);
+                out_el = std::min(total_lines, el + ctx_lines);
+                return true;
+            }
+        }
+        return false;
+    };
+
+    const int session_cache_max_rows = std::clamp(args.value("session_cache_max_rows", 500), 10, 5000);
+    auto upsert_session_cache = [&](const std::string& rel_p, const std::string& sk, const std::string& sha,
+                                    uint64_t f_frn, int tot_l, const std::string& raw_slice) {
+        const std::string store_snap = (raw_slice.size() <= 262144) ? raw_slice : "";
+        db.exec(
+            "INSERT OR REPLACE INTO session_read_cache(session_key,rel_path,slice_key,sha256,frn,total_lines,cached_at,snapshot_text)"
+            "VALUES(?,?,?,?,?,?,?,?)",
+            {session_id, rel_p, sk, sha, static_cast<int64_t>(f_frn), tot_l, now(), store_snap});
+        db.exec(
+            "DELETE FROM session_read_cache WHERE rowid NOT IN ("
+            "SELECT rowid FROM session_read_cache ORDER BY cached_at DESC, rowid DESC LIMIT ?)",
+            {session_cache_max_rows});
+    };
 
     for (const auto& item : req_items) {
         std::string raw_path;
         std::string known_sha;
+        std::string req_symbol;
+        std::vector<std::string> req_symbols;
         bool outline_only = args.value("outline_only", false);
+        bool force_full = force_full_global;
+        bool diff_if_changed = diff_if_changed_global;
+        bool numbered = with_line_numbers_global;
+        int ctx_lines = 2;
         int start_line = 1;
         int end_line = 0;
         if (item.is_string()) {
@@ -718,7 +1007,17 @@ Json tool_read_bundle(const Project& p, Database& db, const Json& args) {
         } else if (item.is_object()) {
             raw_path = item.value("path", item.value("file", ""));
             known_sha = item.value("known_sha256", "");
+            req_symbol = item.value("symbol", "");
+            if (item.contains("symbols") && item["symbols"].is_array()) {
+                for (const auto& sy : item["symbols"]) {
+                    if (sy.is_string() && !sy.get<std::string>().empty()) req_symbols.push_back(sy.get<std::string>());
+                }
+            }
             outline_only = item.value("outline_only", outline_only);
+            force_full = item.value("force_full", force_full);
+            diff_if_changed = item.value("diff_if_changed", diff_if_changed);
+            numbered = item.value("with_line_numbers", numbered);
+            ctx_lines = std::clamp(item.value("context_lines", 2), 0, 30);
             start_line = std::max(1, item.value("start_line", 1));
             end_line = std::max(0, item.value("end_line", 0));
         }
@@ -746,7 +1045,7 @@ Json tool_read_bundle(const Project& p, Database& db, const Json& args) {
         read_frns.push_back(frn);
         tokens_raw += static_cast<int>(content.size() / 4);
 
-        if (!known_sha.empty() && known_sha == cur_sha) {
+        if (!known_sha.empty() && known_sha == cur_sha && !force_full) {
             ++skipped_by_sha;
             results.push_back({
                 {"path", rel},
@@ -781,17 +1080,182 @@ Json tool_read_bundle(const Project& p, Database& db, const Json& args) {
 
         const auto lines = split_lines_st(content);
         const int total_lines = static_cast<int>(lines.size());
+
+        // Multi-symbol extraction from the same file in a single disk read (`items[].symbols: [...]`)
+        if (!req_symbols.empty()) {
+            std::string sym_key = "SYMS:";
+            for (size_t si = 0; si < req_symbols.size(); ++si) {
+                if (si > 0) sym_key += "+";
+                sym_key += req_symbols[si];
+            }
+            if (use_session_cache && !force_full) {
+                auto crows = db.query(
+                    "SELECT sha256, cached_at FROM session_read_cache WHERE session_key=? AND rel_path=? AND slice_key=?",
+                    {session_id, rel, sym_key});
+                if (!crows.empty() && crows[0]["sha256"].get<std::string>() == cur_sha) {
+                    ++skipped_by_session;
+                    ++skipped_by_sha;
+                    results.push_back({
+                        {"path", rel},
+                        {"status", "UNCHANGED_IN_SESSION"},
+                        {"session_id", session_id},
+                        {"slice_key", sym_key},
+                        {"sha256", cur_sha},
+                        {"frn", frn},
+                        {"cached_at", crows[0]["cached_at"]},
+                        {"bytes_saved", content.size()}
+                    });
+                    continue;
+                }
+            }
+            Json sym_slices = Json::array();
+            int found_cnt = 0;
+            size_t multi_chars = 0;
+            for (const auto& sname : req_symbols) {
+                int s_sl = 1, s_el = 0;
+                const bool ok_s = resolve_symbol_range(abs, rel, sname, lines, total_lines, ctx_lines, s_sl, s_el);
+                if (!ok_s) {
+                    sym_slices.push_back({{"symbol", sname}, {"symbol_found", false}, {"status", "SYMBOL_NOT_FOUND"}});
+                    continue;
+                }
+                ++found_cnt;
+                s_sl = std::clamp(s_sl, 1, std::max(1, total_lines));
+                s_el = std::clamp(s_el, s_sl, std::max(1, total_lines));
+                std::ostringstream soss;
+                for (int i = s_sl; i <= s_el && i <= total_lines; ++i) {
+                    if (i > s_sl) soss << '\n';
+                    if (numbered) soss << i << ": " << lines[static_cast<size_t>(i - 1)];
+                    else soss << lines[static_cast<size_t>(i - 1)];
+                }
+                const std::string sbody = soss.str();
+                multi_chars += sbody.size();
+                sym_slices.push_back({
+                    {"symbol", sname},
+                    {"symbol_found", true},
+                    {"status", "OK"},
+                    {"start_line", s_sl},
+                    {"end_line", s_el},
+                    {"content", sbody}
+                });
+            }
+            if (use_session_cache) {
+                upsert_session_cache(rel, sym_key, cur_sha, frn, total_lines, "");
+            }
+            bundle_chars_used += multi_chars;
+            tokens_returned += static_cast<int>(multi_chars / 4);
+            results.push_back({
+                {"path", rel},
+                {"status", found_cnt > 0 ? "MULTI_SYMBOL_OK" : "SYMBOL_NOT_FOUND"},
+                {"sha256", cur_sha},
+                {"frn", frn},
+                {"total_lines", total_lines},
+                {"symbols_requested", req_symbols.size()},
+                {"symbols_found", found_cnt},
+                {"symbol_slices", std::move(sym_slices)}
+            });
+            continue;
+        }
+
+        bool symbol_found = false;
+        if (!req_symbol.empty()) {
+            symbol_found = resolve_symbol_range(abs, rel, req_symbol, lines, total_lines, ctx_lines, start_line, end_line);
+            if (!symbol_found && !args.value("fallback_full_file", false)) {
+                results.push_back({
+                    {"path", rel},
+                    {"status", "SYMBOL_NOT_FOUND"},
+                    {"symbol", req_symbol},
+                    {"symbol_found", false},
+                    {"sha256", cur_sha},
+                    {"total_lines", total_lines},
+                    {"hint", "Símbolo no localizado; use outline_only:true o pase fallback_full_file:true."}
+                });
+                continue;
+            }
+        }
         const int sl = std::clamp(start_line, 1, std::max(1, total_lines));
         const int el = (end_line > 0) ? std::clamp(end_line, sl, std::max(1, total_lines)) : total_lines;
-        std::ostringstream slice;
+
+        std::ostringstream slice_raw_oss, slice_out_oss;
+        std::vector<std::string> slice_lines;
+        slice_lines.reserve(static_cast<size_t>(std::max(0, el - sl + 1)));
         for (int i = sl; i <= el && i <= total_lines; ++i) {
-            if (i > sl) slice << '\n';
-            slice << lines[static_cast<size_t>(i - 1)];
+            const auto& ln = lines[static_cast<size_t>(i - 1)];
+            slice_lines.push_back(ln);
+            if (i > sl) { slice_raw_oss << '\n'; slice_out_oss << '\n'; }
+            slice_raw_oss << ln;
+            if (numbered) slice_out_oss << i << ": " << ln;
+            else slice_out_oss << ln;
         }
-        const std::string slice_str = slice.str();
+        const std::string slice_raw = slice_raw_oss.str();
+        const std::string slice_str = slice_out_oss.str();
+        const std::string slice_key = req_symbol.empty()
+            ? ("L" + std::to_string(sl) + "-" + std::to_string(el))
+            : ("SYM:" + req_symbol);
+
+        // Server-side session read cache deduplication & compact unified diff on change!
+        if (use_session_cache) {
+            auto crows = db.query(
+                "SELECT sha256, cached_at, snapshot_text FROM session_read_cache WHERE session_key=? AND rel_path=? AND slice_key=?",
+                {session_id, rel, slice_key});
+            if (!crows.empty() && !force_full) {
+                const std::string prev_sha = crows[0]["sha256"].get<std::string>();
+                const std::string cached_at = crows[0]["cached_at"].get<std::string>();
+                if (prev_sha == cur_sha) {
+                    ++skipped_by_session;
+                    ++skipped_by_sha;
+                    results.push_back({
+                        {"path", rel},
+                        {"status", "UNCHANGED_IN_SESSION"},
+                        {"session_id", session_id},
+                        {"slice_key", slice_key},
+                        {"sha256", cur_sha},
+                        {"frn", frn},
+                        {"cached_at", cached_at},
+                        {"bytes_saved", slice_str.size()},
+                        {"hint", "Archivo sin cambios desde la lectura anterior en esta sesión; pase force_full:true para re-leer el contenido completo."}
+                    });
+                    continue;
+                }
+                if (diff_if_changed) {
+                    const std::string prev_snap = crows[0]["snapshot_text"].get<std::string>();
+                    if (!prev_snap.empty()) {
+                        const std::string udiff = build_compact_unified_diff(split_lines_st(prev_snap), slice_lines, 2);
+                        if (!udiff.empty() && udiff.size() * 100 < slice_raw.size() * 65) {
+                            upsert_session_cache(rel, slice_key, cur_sha, frn, total_lines, slice_raw);
+                            ++returned_as_diff;
+                            tokens_returned += static_cast<int>(udiff.size() / 4);
+                            bundle_chars_used += udiff.size();
+                            results.push_back({
+                                {"path", rel},
+                                {"status", "CHANGED_DIFF"},
+                                {"session_id", session_id},
+                                {"slice_key", slice_key},
+                                {"previous_sha256", prev_sha},
+                                {"sha256", cur_sha},
+                                {"frn", frn},
+                                {"total_lines", total_lines},
+                                {"start_line", sl},
+                                {"end_line", el},
+                                {"bytes_saved", slice_raw.size() > udiff.size() ? (slice_raw.size() - udiff.size()) : 0},
+                                {"diff", udiff}
+                            });
+                            continue;
+                        }
+                    }
+                }
+            }
+            upsert_session_cache(rel, slice_key, cur_sha, frn, total_lines, slice_raw);
+        }
+
+        if (max_bundle_chars > 0 && bundle_chars_used + slice_str.size() > max_bundle_chars && !results.empty()) {
+            deferred_paths.push_back({{"path", rel}, {"sha256", cur_sha}, {"total_lines", total_lines}, {"bytes", slice_str.size()}});
+            continue;
+        }
+
+        bundle_chars_used += slice_str.size();
         tokens_returned += static_cast<int>(slice_str.size() / 4);
 
-        results.push_back({
+        Json entry = {
             {"path", rel},
             {"status", "OK"},
             {"sha256", cur_sha},
@@ -800,7 +1264,12 @@ Json tool_read_bundle(const Project& p, Database& db, const Json& args) {
             {"start_line", sl},
             {"end_line", el},
             {"content", slice_str}
-        });
+        };
+        if (!req_symbol.empty()) {
+            entry["symbol"] = req_symbol;
+            entry["symbol_found"] = symbol_found;
+        }
+        results.push_back(std::move(entry));
     }
 
     // Proactively attach pitfalls, failed methods, and decisions from knowledge ledger!
@@ -811,14 +1280,23 @@ Json tool_read_bundle(const Project& p, Database& db, const Json& args) {
                       std::max(0, static_cast<int>(results.size()) - 1), skipped_by_sha,
                       tokens_raw, tokens_returned, elapsed_ms);
 
-    return {
-        {"schema", "migratool.read_bundle/1"},
+    Json resp = {
+        {"schema", "migratool.read_bundle/2"},
         {"count", results.size()},
         {"files_skipped_by_sha256", skipped_by_sha},
+        {"files_skipped_by_session_cache", skipped_by_session},
+        {"files_returned_as_diff", returned_as_diff},
+        {"tokens_raw_est", tokens_raw},
+        {"tokens_returned_est", tokens_returned},
         {"items", std::move(results)},
         {"knowledge_warnings", warnings.value("items", Json::array())},
         {"elapsed_ms", elapsed_ms}
     };
+    if (!deferred_paths.empty()) {
+        resp["budget_truncated"] = true;
+        resp["deferred_items"] = std::move(deferred_paths);
+    }
+    return resp;
 }
 
 Json tool_batch_edit(const Project& p, Database& db, const Json& args, Log log, Cancel* cancel) {
@@ -1047,11 +1525,237 @@ Json tool_batch_edit(const Project& p, Database& db, const Json& args, Log log, 
     return resp;
 }
 
-Json tool_run_verified(const Project& p, Database& db, const Json& args, Log /*log*/, Cancel* cancel) {
+Json tool_run_verified(const Project& p, Database& db, const Json& args, Log log, Cancel* cancel) {
     runs_telemetry_schema(db);
     const std::string action = args.value("action", "run");
     const std::string actor = args.value("actor", "agent");
     const std::string ws_id = args.value("workstream_id", active_workstream_id(db, actor));
+
+    // Lossless raw evidence retrieval from preserved combined.log (never loses compiler/test output)
+    if (action == "get_raw_evidence") {
+        const std::string run_id = args.at("run_id").get<std::string>();
+        auto rows = db.query("SELECT id,status,exit_code,raw_bytes,distilled_bytes,log_path,git_head,at_iso FROM verified_runs WHERE id=?", {run_id});
+        if (rows.empty()) throw std::runtime_error("RUN_NOT_FOUND: " + run_id);
+        const std::string lpath_s = rows[0]["log_path"].get<std::string>();
+        const fs::path lpath = p.resolve_confined(lpath_s, /*allow_state_dir=*/true, nullptr, nullptr, false, false);
+        const std::string full_log = read_text(lpath, 32 * 1024 * 1024);
+        const auto all_lines = split_lines_st(full_log);
+        const int total_lines = static_cast<int>(all_lines.size());
+        const int sl = std::clamp(args.value("start_line", 1), 1, std::max(1, total_lines));
+        const int el = std::clamp(args.value("end_line", total_lines), sl, std::max(sl, total_lines));
+        const std::string pat = args.value("pattern", "");
+        const size_t max_chars = std::clamp<size_t>(args.value("max_chars", size_t(32000)), 256, 256000);
+        std::ostringstream oss;
+        bool truncated = false;
+        int matched = 0, actual_end = sl - 1;
+        for (int i = sl; i <= el && i <= total_lines; ++i) {
+            const auto& ln = all_lines[static_cast<size_t>(i - 1)];
+            if (!pat.empty() && ln.find(pat) == std::string::npos) continue;
+            const std::string row_s = std::to_string(i) + ": " + ln;
+            if (matched > 0 && static_cast<size_t>(oss.tellp()) + row_s.size() + 1 > max_chars) {
+                truncated = true;
+                break;
+            }
+            if (matched > 0) oss << '\n';
+            oss << row_s;
+            ++matched;
+            actual_end = i;
+        }
+        return {
+            {"schema", "migratool.run_verified.raw_evidence/1"},
+            {"ok", true},
+            {"run_id", run_id},
+            {"status", rows[0]["status"]},
+            {"exit_code", rows[0]["exit_code"]},
+            {"log_path", lpath_s},
+            {"raw_bytes", full_log.size()},
+            {"total_lines", total_lines},
+            {"start_line", sl},
+            {"end_line", actual_end},
+            {"lines_returned", matched},
+            {"truncated", truncated || (pat.empty() && actual_end < total_lines)},
+            {"content", oss.str()}
+        };
+    }
+
+    // Multi-command Batch / DAG execution (eliminates multi-turn wait/poll loops)
+    if (args.contains("commands") && args["commands"].is_array() && !args["commands"].empty()) {
+        const auto t_batch = std::chrono::steady_clock::now();
+        const auto& cmds = args["commands"];
+        if (cmds.size() > 16) throw std::runtime_error("run_verified.commands soporta hasta 16 pasos por lote");
+        const bool parallel = args.value("parallel", true);
+        const bool stop_on_error = args.value("stop_on_error", true);
+
+        struct StepSpec {
+            std::string id;
+            Json step_args;
+            std::vector<std::string> deps;
+        };
+        std::vector<StepSpec> steps;
+        std::unordered_map<std::string, size_t> id_to_idx;
+        for (size_t i = 0; i < cmds.size(); ++i) {
+            StepSpec sp;
+            if (cmds[i].is_string() || cmds[i].is_array()) {
+                sp.id = "step_" + std::to_string(i + 1);
+                sp.step_args = {{"command", cmds[i]}, {"actor", actor}, {"workstream_id", ws_id},
+                                {"allow_no_tests", args.value("allow_no_tests", true)}};
+            } else if (cmds[i].is_object()) {
+                sp.id = cmds[i].value("id", "step_" + std::to_string(i + 1));
+                sp.step_args = cmds[i];
+                if (!sp.step_args.contains("actor")) sp.step_args["actor"] = actor;
+                if (!sp.step_args.contains("workstream_id")) sp.step_args["workstream_id"] = ws_id;
+                if (!sp.step_args.contains("allow_no_tests")) sp.step_args["allow_no_tests"] = args.value("allow_no_tests", true);
+                if (cmds[i].contains("depends_on") && cmds[i]["depends_on"].is_array()) {
+                    for (const auto& d : cmds[i]["depends_on"]) if (d.is_string()) sp.deps.push_back(d.get<std::string>());
+                }
+            } else {
+                throw std::runtime_error("run_verified.commands[" + std::to_string(i) + "] inválido");
+            }
+            if (!id_to_idx.emplace(sp.id, i).second) {
+                throw std::runtime_error("BATCH_RUN_DUPLICATE_STEP_ID: " + sp.id);
+            }
+            steps.push_back(std::move(sp));
+        }
+
+        // Validate DAG dependencies and reject cycles before executing anything
+        std::vector<int> color(steps.size(), 0);
+        std::function<void(size_t)> check_cyc = [&](size_t u) {
+            color[u] = 1;
+            for (const auto& dep : steps[u].deps) {
+                auto it = id_to_idx.find(dep);
+                if (it == id_to_idx.end()) throw std::runtime_error("BATCH_RUN_UNKNOWN_DEPENDENCY: " + dep);
+                if (color[it->second] == 1) throw std::runtime_error("BATCH_RUN_DAG_CYCLE: ciclo detectado en " + dep);
+                if (color[it->second] == 0) check_cyc(it->second);
+            }
+            color[u] = 2;
+        };
+        for (size_t i = 0; i < steps.size(); ++i) if (color[i] == 0) check_cyc(i);
+
+        std::vector<int> state(steps.size(), 0); // 0=pending, 1=passed, 2=failed, 3=skipped
+        std::vector<Json> step_results(steps.size());
+        size_t done_cnt = 0;
+        int waves = 0;
+        bool any_failed = false;
+
+        while (done_cnt < steps.size()) {
+            std::vector<size_t> ready_wave;
+            for (size_t i = 0; i < steps.size(); ++i) {
+                if (state[i] != 0) continue;
+                bool dep_failed = false;
+                bool deps_done = true;
+                for (const auto& d : steps[i].deps) {
+                    const int ds = state[id_to_idx[d]];
+                    if (ds == 0) { deps_done = false; break; }
+                    if (ds != 1) dep_failed = true;
+                }
+                if (!deps_done) continue;
+                if (dep_failed || (stop_on_error && any_failed)) {
+                    state[i] = 3;
+                    step_results[i] = {{"id", steps[i].id}, {"ok", false}, {"status", "SKIPPED_DEPENDENCY_OR_PRIOR_FAILED"}};
+                    ++done_cnt;
+                } else {
+                    ready_wave.push_back(i);
+                }
+            }
+            if (ready_wave.empty()) break;
+            ++waves;
+            if (parallel && ready_wave.size() > 1) {
+                std::vector<std::thread> workers;
+                std::mutex res_mu;
+                for (size_t idx : ready_wave) {
+                    workers.emplace_back([&, idx]() {
+                        Json sr;
+                        bool ok_step = false;
+                        try {
+                            Database wdb(p);
+                            sr = tool_run_verified(p, wdb, steps[idx].step_args, log, cancel);
+                            ok_step = sr.value("ok", false);
+                        } catch (const std::exception& e) {
+                            sr = {{"ok", false}, {"status", "ERROR"}, {"error", e.what()}};
+                        }
+                        sr["id"] = steps[idx].id;
+                        std::lock_guard lk(res_mu);
+                        step_results[idx] = std::move(sr);
+                        state[idx] = ok_step ? 1 : 2;
+                        if (!ok_step) any_failed = true;
+                    });
+                }
+                for (auto& w : workers) if (w.joinable()) w.join();
+                done_cnt += ready_wave.size();
+            } else {
+                for (size_t idx : ready_wave) {
+                    if (stop_on_error && any_failed) {
+                        state[idx] = 3;
+                        step_results[idx] = {{"id", steps[idx].id}, {"ok", false}, {"status", "SKIPPED_PRIOR_FAILED"}};
+                        ++done_cnt;
+                        continue;
+                    }
+                    Json sr;
+                    bool ok_step = false;
+                    try {
+                        sr = tool_run_verified(p, db, steps[idx].step_args, log, cancel);
+                        ok_step = sr.value("ok", false);
+                    } catch (const std::exception& e) {
+                        sr = {{"ok", false}, {"status", "ERROR"}, {"error", e.what()}};
+                    }
+                    sr["id"] = steps[idx].id;
+                    step_results[idx] = std::move(sr);
+                    state[idx] = ok_step ? 1 : 2;
+                    if (!ok_step) any_failed = true;
+                    ++done_cnt;
+                }
+            }
+        }
+
+        int64_t tot_raw = 0, tot_dist = 0;
+        int passed_steps = 0, failed_steps = 0, skipped_steps = 0;
+        Json steps_out = Json::array();
+        Json failed_step_ids = Json::array();
+        Json consolidated_errors = Json::array();
+        for (size_t i = 0; i < steps.size(); ++i) {
+            if (state[i] == 1) ++passed_steps;
+            else if (state[i] == 2) {
+                ++failed_steps;
+                failed_step_ids.push_back(steps[i].id);
+            } else {
+                ++skipped_steps;
+            }
+            tot_raw += step_results[i].value("raw_bytes", int64_t{0});
+            tot_dist += step_results[i].value("distilled_bytes", int64_t{0});
+            if (step_results[i].contains("errors") && step_results[i]["errors"].is_array()) {
+                for (const auto& er : step_results[i]["errors"]) {
+                    if (consolidated_errors.size() >= 25) break;
+                    Json ce = er;
+                    if (ce.is_object()) ce["step_id"] = steps[i].id;
+                    consolidated_errors.push_back(std::move(ce));
+                }
+            } else if (state[i] == 2 && step_results[i].contains("error") && consolidated_errors.size() < 25) {
+                consolidated_errors.push_back({{"step_id", steps[i].id}, {"message", step_results[i]["error"]}});
+            }
+            steps_out.push_back(std::move(step_results[i]));
+        }
+        const auto batch_ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t_batch).count();
+        record_efficiency(db, "run_verified_batch", "core", actor, 3400, 200, tot_dist,
+                          std::max(0, static_cast<int>(steps.size()) - 1), 0,
+                          static_cast<int>(tot_raw / 4), static_cast<int>(tot_dist / 4), batch_ms, ws_id);
+        return {
+            {"schema", "migratool.run_verified.batch/1"},
+            {"ok", failed_steps == 0 && skipped_steps == 0},
+            {"status", (failed_steps == 0 && skipped_steps == 0) ? "PASSED" : "FAILED"},
+            {"steps_total", steps.size()},
+            {"steps_passed", passed_steps},
+            {"steps_failed", failed_steps},
+            {"steps_skipped", skipped_steps},
+            {"failed_step_ids", std::move(failed_step_ids)},
+            {"errors", std::move(consolidated_errors)},
+            {"dag_waves_executed", waves},
+            {"parallel", parallel},
+            {"raw_bytes", tot_raw},
+            {"distilled_bytes", tot_dist},
+            {"duration_ms", batch_ms},
+            {"steps", std::move(steps_out)}
+        };
+    }
 
     std::vector<std::string> touched;
     if (args.contains("touched_paths") && args["touched_paths"].is_array()) {
@@ -1091,9 +1795,50 @@ Json tool_run_verified(const Project& p, Database& db, const Json& args, Log /*l
         argv = {ctest_bin, "--preset", args.value("preset", "release"),
                 "-R", sel_plan["ctest_regex"].get<std::string>(), "--output-on-failure"};
     }
-    if (argv.empty()) throw std::runtime_error("run_verified requiere command o auto_select_tests:true");
+    if (argv.empty()) throw std::runtime_error("run_verified requiere command, commands[] o auto_select_tests:true");
 
     const std::string recipe = args.value("recipe", args.value("env_profile", ""));
+    const fs::path cwd = args.contains("cwd") ? p.resolve(args["cwd"].get<std::string>()) : p.directory();
+    const std::string cmd_json_str = Json(argv).dump();
+
+    // Explicit opt-in reuse for identical clean-tree verified runs (disabled by default so real runs never silently skip!)
+    if (args.value("reuse_if_unchanged", false)) {
+        const auto gsum = git_repo_summary_cached(p, db);
+        const std::string head = gsum.value("head_commit", "");
+        const bool dirty = gsum.value("dirty", true);
+        if (!head.empty() && !dirty) {
+            auto prev = db.query(
+                "SELECT id,at_iso,exit_code,duration_ms,status,passed_count,failed_count,raw_bytes,distilled_bytes,log_path "
+                "FROM verified_runs WHERE command_json=? AND env_profile=? AND cwd=? AND git_head=? AND status IN('PASSED','NO_TESTS_DETECTED') "
+                "ORDER BY at_iso DESC LIMIT 1",
+                {cmd_json_str, recipe, path_text(cwd), head});
+            if (!prev.empty()) {
+                const bool prev_ok = (prev[0]["status"] == "PASSED") || (args.value("allow_no_tests", false) && prev[0]["status"] == "NO_TESTS_DETECTED");
+                if (prev_ok) {
+                    return {
+                        {"schema", "migratool.run_verified/1"},
+                        {"run_id", prev[0]["id"]},
+                        {"reused_from_verified_run", true},
+                        {"verified_at", prev[0]["at_iso"]},
+                        {"git_head", head},
+                        {"ok", true},
+                        {"status", prev[0]["status"]},
+                        {"process_ok", true},
+                        {"exit_code", prev[0]["exit_code"]},
+                        {"duration_ms", 0},
+                        {"original_duration_ms", prev[0]["duration_ms"]},
+                        {"passed_count", prev[0]["passed_count"]},
+                        {"failed_count", prev[0]["failed_count"]},
+                        {"errors", Json::array()},
+                        {"raw_bytes", prev[0]["raw_bytes"]},
+                        {"distilled_bytes", prev[0]["distilled_bytes"]},
+                        {"log_path", prev[0]["log_path"]}
+                    };
+                }
+            }
+        }
+    }
+
     Json env_json = Json::object();
     if (!recipe.empty()) {
         for (const auto& [k, v] : env_materialize_recipe(recipe)) env_json[k] = v;
@@ -1101,7 +1846,6 @@ Json tool_run_verified(const Project& p, Database& db, const Json& args, Log /*l
 
     const std::string run_id = "run-" + unique_id();
     const fs::path log_dir = p.state_dir() / L"runs" / wide(run_id);
-    const fs::path cwd = args.contains("cwd") ? p.resolve(args["cwd"].get<std::string>()) : p.directory();
     const auto t0 = std::chrono::steady_clock::now();
     const Json proc = run_process(argv, cwd, "", log_dir, args.value("timeout_ms", 120000), cancel, env_json);
     const auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
@@ -1120,10 +1864,11 @@ Json tool_run_verified(const Project& p, Database& db, const Json& args, Log /*l
     const fs::path full_log_file = log_dir / L"combined.log";
     write_text(full_log_file, combined);
 
-    // Multi-language C++23 Error Distiller (MSVC, Clang/GCC, CMake, CTest, Pytest, Rust, TypeScript)
+    // Multi-language C++23 Error Distiller (MSVC compiler + LNK linker, Ninja, Clang/GCC, CMake, CTest, Pytest, Rust, TypeScript)
     Json errors = Json::array();
     int passed_cnt = 0, failed_cnt = 0;
     static const std::regex msvc_re(R"(([^\r\n\(]+)\((\d+)(?:,(\d+))?\)\s*:\s*(?:fatal\s+)?error\s+([A-Z]+\d+)\s*:\s*(.+))");
+    static const std::regex msvc_lnk_re(R"(([^\r\n:]+)\s*:\s*(?:fatal\s+)?error\s+(LNK\d+)\s*:\s*(.+))");
     static const std::regex gcc_re(R"(([^\r\n:]+):(\d+):(?:(\d+):)?\s*(?:fatal\s+)?error:\s*(.+))");
     static const std::regex py_re(R"(File \"([^\"]+)\", line (\d+))");
 
@@ -1133,6 +1878,11 @@ Json tool_run_verified(const Project& p, Database& db, const Json& args, Log /*l
             if (errors.size() < 25) {
                 errors.push_back({{"tool", "msvc"}, {"file", m[1].str()}, {"line", std::stoi(m[2].str())},
                                   {"code", m[4].str()}, {"message", m[5].str()}});
+            }
+            ++failed_cnt;
+        } else if (std::regex_search(ln, m, msvc_lnk_re)) {
+            if (errors.size() < 25) {
+                errors.push_back({{"tool", "msvc_linker"}, {"file", m[1].str()}, {"code", m[2].str()}, {"message", m[3].str()}});
             }
             ++failed_cnt;
         } else if (std::regex_search(ln, m, gcc_re)) {
@@ -1148,7 +1898,7 @@ Json tool_run_verified(const Project& p, Database& db, const Json& args, Log /*l
         } else if (ln.find("FAILED") != std::string::npos || ln.find("AssertionError") != std::string::npos ||
                    ln.find("CMake Error") != std::string::npos || ln.find("error[E") != std::string::npos) {
             if (errors.size() < 25) {
-                errors.push_back({{"tool", "test_runner"}, {"message", ln}});
+                errors.push_back({{"tool", ln.starts_with("FAILED:") ? "ninja" : "test_runner"}, {"message", ln}});
             }
             ++failed_cnt;
         } else if (ln.find("PASSED") != std::string::npos || ln.find("Passed") != std::string::npos) {
