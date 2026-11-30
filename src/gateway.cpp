@@ -3740,10 +3740,10 @@ Json agent_tools(const std::string& profile){
 
     auto schema_for = [&](const std::string& name) -> Json {
         Json p = {{"project",s_str}};
-        if (name == "agent_wake") { p["actor"]=s_str; p["session_id"]=s_str; }
+        if (name == "agent_wake") { p["actor"]=s_str; p["session_id"]=s_str; p["context_epoch"]=s_str; }
         else if (name == "delta_since") { p["since_iso"]=s_str; p["since_lineage_id"]=s_int; }
         else if (name == "repo_map") { p["focus_files"]=s_arr; p["token_budget"]=s_int; }
-        else if (name == "read_bundle") { p["items"]=s_arr; p["paths"]=s_arr; p["images"]=s_arr; p["session_id"]=s_str; }
+        else if (name == "read_bundle") { p["items"]=s_arr; p["paths"]=s_arr; p["images"]=s_arr; p["session_id"]=s_str; p["context_epoch"]=s_str; }
         else if (name == "batch_edit") { p["edits"]=s_arr; p["workstream_id"]=s_str; p["idempotency_key"]=s_str; }
         else if (name == "run_verified") { p["action"]=s_str; p["command"]=s_arr; p["commands"]=s_arr; p["run_id"]=s_str; }
         else if (name == "impact_analysis") { p["path"]=s_str; p["symbol"]=s_str; }

@@ -24,7 +24,7 @@ Cuando el servidor MCP `migratool` esté activo (recomendado **`--profile core -
    - Verifica en vivo (`< 3 ms`) el `SHA-256` en disco y `.git/HEAD` (`CONFIRMED`, `STALE`, `MODIFIED_EXTERNALLY`).
    - Incluye el paquete de recuperación post-compactación **`working_set`** (`include_working_set: true`) con estado SHA-256 actual de archivos recientes (`UNCHANGED` / `MODIFIED_SINCE_LAST_READ`) y símbolos principales, además de `tree_freshness`, alertas de `knowledge`, cola DAG `ready_tasks` y métricas `BM1..BM7` en vivo.
 2. **Ciclo de desarrollo en 4 llamadas (`BM3`)**:
-   - `agent_wake` $\rightarrow$ `read_bundle` (`session_id`, `items[].symbol` / `items[].symbols[]`, `diff_if_changed: true`, `images[]`, skip `UNCHANGED_IN_SESSION` / `CHANGED_DIFF`) $\rightarrow$ `batch_edit` (7 etapas durables + `idempotency_key`) $\rightarrow$ `run_verified` (`commands[]` en DAG paralelo Win32 IOCP, `auto_select_tests: true`, destilador MSVC/`LNK`/Ninja/Clang/Pytest y `action: "get_raw_evidence"`).
+   - `agent_wake` $\rightarrow$ `read_bundle` (`session_id`, `context_epoch`, `items[].symbol` / `items[].symbols[]`, `diff_if_changed: true`, `images[]`, skip `UNCHANGED_IN_SESSION` / `CHANGED_DIFF`) $\rightarrow$ `batch_edit` (7 etapas durables + `idempotency_key`) $\rightarrow$ `run_verified` (`commands[]` en DAG paralelo Win32 IOCP, `auto_select_tests: true`, destilador MSVC/`LNK`/Ninja/Clang/Pytest y `action: "get_raw_evidence"`).
 3. **Consultar toolchains, telemetría e imágenes incluso sin proyecto activo**:
    - `env_tools`, `session_audit` y `visual_audit` funcionan **con o sin proyecto activo**: `env_tools({"action": "summary"})`, `session_audit({"action": "host_readiness"})`, `session_audit({"action": "discover", "analyze": true, "limit_per_platform": 10})`, `visual_audit({"images": [...], "baseline_dir": "...", "contact_sheet_out": "..."})`.
 
@@ -177,7 +177,7 @@ Migratool v2.1 se autolimpia automáticamente en segundo plano cada 30 minutos (
 1. **Búsqueda multi-patrón en un solo pase (`search_pattern`)**:
    - Agrupe hasta 25 patrones literales o regex en `patterns: ["TODO", {"name": "fn", "pattern": "int\\s+foo\\(", "is_regex": true}]` leyendo cada archivo una sola vez (`-90 %` llamadas y lecturas de disco), con `count_only: true`, `files_only: true` y `preserve_raw_evidence: true` (`raw_evidence_path`).
 2. **Lectura con caché de sesión, diffs y multi-símbolo (`read_bundle`)**:
-   - Pase `session_id` para activar `session_read_cache` (con poda LRU automática): devuelve `UNCHANGED_IN_SESSION` si el archivo no cambió y `CHANGED_DIFF` (diff unificado compacto) si cambió parcialmente.
+   - Pase `session_id` y `context_epoch` para reutilizar contenido entregado. Cambie de época tras una compactación. Si se desconoce la época, recupere el fragmento con `force_full: true`.
    - Use `items: [{"path": "src/app.cpp", "symbols": ["Widget::Widget", "Widget::run"]}]` para extraer varios símbolos del mismo archivo en una sola lectura (con guarda `SYMBOL_NOT_FOUND` que evita volcar archivos completos).
 3. **Ejecución paralela en DAG sin bucles `wait`/`poll` (`run_verified`)**:
    - Pase `commands: [{"id": "build", "command": "..."}, {"id": "test", "command": "...", "depends_on": ["build"]}]` supervisados por Win32 IOCP (`JOBOBJECT_ASSOCIATE_COMPLETION_PORT`), con `failed_step_ids` y `errors[]` consolidados en el nivel superior, más `action: "get_raw_evidence"` para inspeccionar líneas exactas del `combined.log` sin pérdida.

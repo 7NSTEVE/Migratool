@@ -1,5 +1,18 @@
 # Changelog
 
+## [Unreleased]
+
+### Fixed
+
+- `read_bundle` tracks delivered slices by explicit session and context epoch, path, selector and digest. The first request in a new context returns the requested content. Reply bounding and deferred items cannot mark an unseen slice as delivered. `agent_wake` recovers recent file references for the requested session.
+- `session_audit` keys cached analyses by source SHA-256, parser version, format and path. Codex distinguishes explicit compactions from inferred context drops. Quota observations require comparable counter samples from the same reset window and report unattributed increments and missing coverage.
+- A/B comparisons surface the measured unit and coverage. Comparisons without a comparable cohort return a null primary result. The telemetry view distinguishes a measured zero from unavailable quota. Host readiness checks local registration separately from successful calls.
+
+### Verification
+
+- Windows x64 Release passed all 24 CTest suites. The core profile lists 12 tools in a 3,912-byte schema. The telemetry view distinguishes unavailable data from a measured zero.
+- Live-client A/B acceptance and user-level MCP rollout remain pending.
+
 ## [3.2.0] - 2026-11-30 — Agent Acceleration, Native Telemetry Engine, WIC Visual Audit, Compact MCP & Watcher Hardening
 
 ### Universal Streaming Agent Session Telemetry & Host Readiness (`include/migratool/session_telemetry.hpp`, `src/session_telemetry.cpp`, `tests/session_telemetry_tests.cpp`)

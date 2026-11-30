@@ -405,6 +405,11 @@ Json select_affected_tests(const Project& p, Database& db, const std::vector<std
     };
 }
 
+static std::string read_session_prefix(const std::string& session_id) {
+    if (session_id.empty()) return {};
+    return "context:" + sha256(session_id) + ":";
+}
+
 Json tool_agent_wake(const Project& p, Database& db, const Json& args) {
     const auto t0 = std::chrono::steady_clock::now();
     runs_telemetry_schema(db);
@@ -528,11 +533,13 @@ Json tool_agent_wake(const Project& p, Database& db, const Json& args) {
             });
         };
         if (!ws_session.empty()) {
-            auto crows = db.query("SELECT rel_path, sha256 FROM session_read_cache WHERE session_key=? ORDER BY cached_at DESC LIMIT 15", {ws_session});
-            for (const auto& cr : crows) push_ws_file(cr["rel_path"].get<std::string>(), cr["sha256"].get<std::string>(), "session_read_cache");
-        } else {
-            auto crows = db.query("SELECT rel_path, sha256 FROM session_read_cache ORDER BY cached_at DESC LIMIT 10");
-            for (const auto& cr : crows) push_ws_file(cr["rel_path"].get<std::string>(), cr["sha256"].get<std::string>(), "session_read_cache");
+            const std::string prefix = read_session_prefix(ws_session);
+            const auto crows = db.query(
+                "SELECT rel_path, sha256 FROM session_read_cache "
+                "WHERE session_key=? OR session_key LIKE ? ORDER BY cached_at DESC, rowid DESC LIMIT 60",
+                {ws_session, prefix + "%"});
+            for (const auto& cr : crows)
+                push_ws_file(cr["rel_path"].get<std::string>(), cr["sha256"].get<std::string>(), "session_read_cache");
         }
         for (const auto& ff : focus_files) push_ws_file(norm_rel_st(ff), "", "workstream_focus");
     }
@@ -556,6 +563,7 @@ Json tool_agent_wake(const Project& p, Database& db, const Json& args) {
         {"tree_freshness", std::move(roots)},
         {"workstreams", std::move(ws_reconcile)},
         {"working_set", std::move(working_set)},
+        {"context_epoch", args.value("context_epoch", "")},
         {"multiagent_coordination", {
             {"registered_worktrees_count", wt_total},
             {"unintegrated_mandatory_worktrees_count", wt_unintegrated},
@@ -816,8 +824,10 @@ Json tool_read_bundle(const Project& p, Database& db, const Json& args) {
     if (req_items.empty()) throw std::runtime_error("read_bundle requiere items, paths o images");
     if (req_items.size() > 25) throw std::runtime_error("read_bundle soporta hasta 25 elementos por llamada");
 
-    const std::string session_id = args.value("session_id", args.value("dedup_session", false) ? ("actor:" + args.value("actor", "agent")) : "");
-    const bool use_session_cache = !session_id.empty();
+    const std::string session_id = args.value("session_id", "");
+    const std::string context_epoch = args.value("context_epoch", "");
+    const bool use_session_cache = !session_id.empty() && !context_epoch.empty();
+    const std::string cache_session = use_session_cache ? read_session_prefix(session_id) + sha256(context_epoch) : "";
     const bool force_full_global = args.value("force_full", false);
     const bool diff_if_changed_global = args.value("diff_if_changed", use_session_cache);
     const bool with_line_numbers_global = args.value("with_line_numbers", false);
@@ -977,17 +987,16 @@ Json tool_read_bundle(const Project& p, Database& db, const Json& args) {
     };
 
     const int session_cache_max_rows = std::clamp(args.value("session_cache_max_rows", 500), 10, 5000);
-    auto upsert_session_cache = [&](const std::string& rel_p, const std::string& sk, const std::string& sha,
-                                    uint64_t f_frn, int tot_l, const std::string& raw_slice) {
-        const std::string store_snap = (raw_slice.size() <= 262144) ? raw_slice : "";
-        db.exec(
-            "INSERT OR REPLACE INTO session_read_cache(session_key,rel_path,slice_key,sha256,frn,total_lines,cached_at,snapshot_text)"
-            "VALUES(?,?,?,?,?,?,?,?)",
-            {session_id, rel_p, sk, sha, static_cast<int64_t>(f_frn), tot_l, now(), store_snap});
-        db.exec(
-            "DELETE FROM session_read_cache WHERE rowid NOT IN ("
-            "SELECT rowid FROM session_read_cache ORDER BY cached_at DESC, rowid DESC LIMIT ?)",
-            {session_cache_max_rows});
+    struct ReadDelivery {
+        std::string path, selector, sha, snapshot;
+        int64_t frn;
+        int total_lines;
+    };
+    std::vector<ReadDelivery> deliveries;
+    auto remember_delivery = [&](const std::string& path, const std::string& selector, const std::string& sha,
+                                 uint64_t frn, int total_lines, const std::string& content) {
+        deliveries.push_back({path, selector, sha, content.size() <= 262144 ? content : "",
+                              static_cast<int64_t>(frn), total_lines});
     };
 
     for (const auto& item : req_items) {
@@ -1014,7 +1023,7 @@ Json tool_read_bundle(const Project& p, Database& db, const Json& args) {
                 }
             }
             outline_only = item.value("outline_only", outline_only);
-            force_full = item.value("force_full", force_full);
+            force_full = force_full_global || item.value("force_full", false);
             diff_if_changed = item.value("diff_if_changed", diff_if_changed);
             numbered = item.value("with_line_numbers", numbered);
             ctx_lines = std::clamp(item.value("context_lines", 2), 0, 30);
@@ -1045,7 +1054,8 @@ Json tool_read_bundle(const Project& p, Database& db, const Json& args) {
         read_frns.push_back(frn);
         tokens_raw += static_cast<int>(content.size() / 4);
 
-        if (!known_sha.empty() && known_sha == cur_sha && !force_full) {
+        // The caller may still do a conditional content check outside the epoch protocol.
+        if (context_epoch.empty() && !known_sha.empty() && known_sha == cur_sha && !force_full) {
             ++skipped_by_sha;
             results.push_back({
                 {"path", rel},
@@ -1083,15 +1093,11 @@ Json tool_read_bundle(const Project& p, Database& db, const Json& args) {
 
         // Multi-symbol extraction from the same file in a single disk read (`items[].symbols: [...]`)
         if (!req_symbols.empty()) {
-            std::string sym_key = "SYMS:";
-            for (size_t si = 0; si < req_symbols.size(); ++si) {
-                if (si > 0) sym_key += "+";
-                sym_key += req_symbols[si];
-            }
+            const std::string sym_key = Json::array({"symbols", req_symbols, ctx_lines, numbered}).dump();
             if (use_session_cache && !force_full) {
                 auto crows = db.query(
                     "SELECT sha256, cached_at FROM session_read_cache WHERE session_key=? AND rel_path=? AND slice_key=?",
-                    {session_id, rel, sym_key});
+                    {cache_session, rel, sym_key});
                 if (!crows.empty() && crows[0]["sha256"].get<std::string>() == cur_sha) {
                     ++skipped_by_session;
                     ++skipped_by_sha;
@@ -1138,9 +1144,12 @@ Json tool_read_bundle(const Project& p, Database& db, const Json& args) {
                     {"content", sbody}
                 });
             }
-            if (use_session_cache) {
-                upsert_session_cache(rel, sym_key, cur_sha, frn, total_lines, "");
+            if (max_bundle_chars > 0 && bundle_chars_used + multi_chars > max_bundle_chars && !results.empty()) {
+                deferred_paths.push_back({{"path", rel}, {"sha256", cur_sha}, {"total_lines", total_lines}, {"bytes", multi_chars}});
+                continue;
             }
+            if (use_session_cache && found_cnt > 0)
+                remember_delivery(rel, sym_key, cur_sha, frn, total_lines, "");
             bundle_chars_used += multi_chars;
             tokens_returned += static_cast<int>(multi_chars / 4);
             results.push_back({
@@ -1189,14 +1198,14 @@ Json tool_read_bundle(const Project& p, Database& db, const Json& args) {
         const std::string slice_raw = slice_raw_oss.str();
         const std::string slice_str = slice_out_oss.str();
         const std::string slice_key = req_symbol.empty()
-            ? ("L" + std::to_string(sl) + "-" + std::to_string(el))
-            : ("SYM:" + req_symbol);
+            ? Json::array({"lines", sl, el, numbered}).dump()
+            : Json::array({"symbol", req_symbol, ctx_lines, numbered, symbol_found}).dump();
 
         // Server-side session read cache deduplication & compact unified diff on change!
         if (use_session_cache) {
             auto crows = db.query(
                 "SELECT sha256, cached_at, snapshot_text FROM session_read_cache WHERE session_key=? AND rel_path=? AND slice_key=?",
-                {session_id, rel, slice_key});
+                {cache_session, rel, slice_key});
             if (!crows.empty() && !force_full) {
                 const std::string prev_sha = crows[0]["sha256"].get<std::string>();
                 const std::string cached_at = crows[0]["cached_at"].get<std::string>();
@@ -1220,8 +1229,10 @@ Json tool_read_bundle(const Project& p, Database& db, const Json& args) {
                     const std::string prev_snap = crows[0]["snapshot_text"].get<std::string>();
                     if (!prev_snap.empty()) {
                         const std::string udiff = build_compact_unified_diff(split_lines_st(prev_snap), slice_lines, 2);
-                        if (!udiff.empty() && udiff.size() * 100 < slice_raw.size() * 65) {
-                            upsert_session_cache(rel, slice_key, cur_sha, frn, total_lines, slice_raw);
+                        const bool fits_bundle = max_bundle_chars == 0 || results.empty()
+                            || bundle_chars_used + udiff.size() <= max_bundle_chars;
+                        if (fits_bundle && !udiff.empty() && udiff.size() * 100 < slice_raw.size() * 65) {
+                            remember_delivery(rel, slice_key, cur_sha, frn, total_lines, slice_raw);
                             ++returned_as_diff;
                             tokens_returned += static_cast<int>(udiff.size() / 4);
                             bundle_chars_used += udiff.size();
@@ -1244,7 +1255,6 @@ Json tool_read_bundle(const Project& p, Database& db, const Json& args) {
                     }
                 }
             }
-            upsert_session_cache(rel, slice_key, cur_sha, frn, total_lines, slice_raw);
         }
 
         if (max_bundle_chars > 0 && bundle_chars_used + slice_str.size() > max_bundle_chars && !results.empty()) {
@@ -1252,6 +1262,7 @@ Json tool_read_bundle(const Project& p, Database& db, const Json& args) {
             continue;
         }
 
+        if (use_session_cache) remember_delivery(rel, slice_key, cur_sha, frn, total_lines, slice_raw);
         bundle_chars_used += slice_str.size();
         tokens_returned += static_cast<int>(slice_str.size() / 4);
 
@@ -1295,6 +1306,23 @@ Json tool_read_bundle(const Project& p, Database& db, const Json& args) {
     if (!deferred_paths.empty()) {
         resp["budget_truncated"] = true;
         resp["deferred_items"] = std::move(deferred_paths);
+    }
+    if (use_session_cache) resp["context_epoch"] = context_epoch;
+
+    // Gateway response bounding may discard items. Only record deliveries when
+    // this envelope safely fits, including the gateway's budget/receipt fields.
+    const int wire_budget = args.value("token_budget", args.value("budget_tokens", 64000));
+    if (!deliveries.empty() && wire_budget >= 256 && wire_budget <= 100000
+        && resp.dump().size() + 192 <= static_cast<size_t>(wire_budget)) {
+        const std::string delivered_at = now();
+        for (const auto& d : deliveries) {
+            db.exec("INSERT OR REPLACE INTO session_read_cache("
+                    "session_key,rel_path,slice_key,sha256,frn,total_lines,cached_at,snapshot_text) VALUES(?,?,?,?,?,?,?,?)",
+                    {cache_session, d.path, d.selector, d.sha, d.frn, d.total_lines, delivered_at, d.snapshot});
+        }
+        db.exec("DELETE FROM session_read_cache WHERE rowid NOT IN ("
+                "SELECT rowid FROM session_read_cache ORDER BY cached_at DESC, rowid DESC LIMIT ?)",
+                {session_cache_max_rows});
     }
     return resp;
 }
