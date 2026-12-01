@@ -1,20 +1,20 @@
 ---
 name: migratool
 description: >
-  Flujo de trabajo óptimo para agentes de IA usando las 71 herramientas MCP y CLI de
-  Migratool v3.2.0 (AI Agent Project OS, Multi-Agent Coordinator & Telemetry Engine): perfil ultra-compacto
-  `--profile core` (`12` supertools, `3,844 B`, `-81.96 %`) + `--compact-wire` (`-47.65 %`), arranque y
-  orientación en 1 llamada (`agent_wake` con `working_set` post-compactación y `project_resume`),
-  telemetría forense multi-hilo (`session_audit`: `analyze`, `discover`, `host_readiness`, `compare`,
+  Flujo de trabajo óptimo para agentes de IA usando las 72 herramientas MCP y CLI de
+  Migratool v3.3.0 (AI Agent Project OS, Multi-Agent Coordinator & Causal Telemetry Engine): perfil ultra-compacto
+  `--profile core --compact-wire --auto-cwd` (`12` supertools, `3,980 B`, `-81.89 %`, auto-enlace `rootUri` / rutas sin `--project`),
+  orientación y rehidratación post-compactación en 1 llamada (`agent_wake(after_compaction:true)` y `project_resume`),
+  telemetría causal multi-hilo (`session_audit`: `analyze`, `discover(sampling:"stratified")`, `host_readiness`, `compare`,
   `audit_instructions`), auditoría visual nativa WIC (`visual_audit` / `read_bundle(images)`),
-  búsqueda multi-patrón en un pase (`search_pattern(patterns[])`), lectura con caché de sesión/diff/multi-símbolo
-  (`read_bundle`), ejecución paralela DAG IOCP (`run_verified(commands[], get_raw_evidence)`),
+  búsqueda determinista multi-patrón en un pase (`search_pattern(patterns[])`), lectura con caché 3-estados/rehidratación/diff/multi-símbolo
+  (`read_bundle` con alias multiagente), ejecución paralela DAG IOCP (`run_verified(commands[], get_raw_evidence)`),
   coordinación multi-agente (`worktree_inventory`, `integrate_ready`, `build_canonical`, `storage_audit`,
   `discover_replicas`, `project_health`, `code_audit`), `workstream`, `knowledge`, `docs_hub`,
   `path_history`, `env_tools`, `repo_map`, `batch_edit`, Motor Ultra-Escala 6M+ archivos y `fs_organize`.
 ---
 
-# Migratool v3.2.0 — AI Agent Project OS, Multi-Agent Coordinator & Telemetry Engine
+# Migratool v3.3.0 — AI Agent Project OS, Multi-Agent Coordinator & Causal Telemetry Engine
 
 ## Regla de Oro: Arranque en 1 Llamada (`agent_wake` / `project_resume`) y Política Zero-Shell
 

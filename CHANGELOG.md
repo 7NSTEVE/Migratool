@@ -1,5 +1,51 @@
 # Changelog
 
+## [3.3.0] - 2026-11-30 — Multi-Agent Workspace Auto-Resolution, Compaction-Safe Rehydration, Causal Session Telemetry, Build Receipts & Deterministic Search
+
+### Frictionless Multi-Agent Workspace Auto-Resolution & Schema Unification (`include/migratool/workspace_registry.hpp`, `src/workspace_registry.cpp`, `include/migratool/gateway.hpp`, `src/mcp.cpp`, `src/main.cpp`, `src/gateway.cpp`)
+- **Zero-`--project` MCP Auto-Binding (`initialize.rootUri` / `workspaceFolders` / `--auto-cwd`)**:
+  - Added `resolve_project_selector_or_dir()` and `infer_project_from_target_path()` with RFC-compliant `file://` / `file:///` percent-decoding, registered-workspace lookup, automatic external `%LOCALAPPDATA%\Migratool\workspaces\<slug>-<hash>\workspace.json` registration (zero target-tree pollution), and hard `WORKSPACE_ROOT_UNSAFE` rejection for filesystem volume roots (`C:\`, `D:\`) and OS system/temp directories.
+  - Upgraded `mcp_server()` in `src/mcp.cpp` to bind the active workspace automatically from `initialize.params.rootUri` or `initialize.params.workspaceFolders[0].uri`, `--auto-cwd` / `MIGRATOOL_MCP_AUTO_CWD=1`, per-call `arguments["project"]` (accepting `.json` path, directory path, `file://` URI, or workspace slug), or enclosing-workspace inference from absolute target file paths on `read_bundle`, `batch_edit`, `read_file`, `edit_file`, `create_file`, and `search_pattern` (while preserving fail-closed `NO_ACTIVE_WORKSPACE` on bare empty `{}` calls when unconfigured).
+- **MCP Schema & Profile Alignment (`BM1` Verified)**:
+  - Registered `visual_audit` directly in `gateway.cpp` `definitions` and `agent_os_set`, removing the legacy `mcp.cpp` fallback shim (`core`: `12` tools / `3,980 B` $\le 4,000\text{ B}$; `agent-os`: `27` tools / `8,677 B` $\le 9,000\text{ B}$; `full`: `72` tools / `21,982 B` $\le 22,000\text{ B}$).
+  - Fixed `run_verified` `command` JSON Schema (`Json::object()` instead of `type: "array"`) so strict JSON-Schema validators in Codex, Claude Code, and Antigravity accept both shell command strings and `argv` arrays.
+  - Synchronized MCP `initialize.result.serverInfo.version` dynamically with `build_identity()["version"]` (`3.3.0`).
+
+### 3-State Compaction-Safe Session Read Cache & Cross-Agent Parameter Aliases (`src/agent_supertools.cpp`)
+- **Compaction-Safe Rehydration (`session_read_cache` Schema v3)**:
+  - Upgraded `runs_telemetry_schema` to version `3` with idempotent `ALTER TABLE` migrations adding `compaction_epoch`, `in_context`, and `cumulative_bytes_at_read` to `session_read_cache`.
+  - Replaced binary session skip logic with a 3-state cache (`ACTIVE_IN_CONTEXT` $\rightarrow$ `UNCHANGED_IN_SESSION` + `structural_anchor`; `EVICTED_BY_COMPACTION` $\rightarrow$ `REHYDRATED_AFTER_COMPACTION` full text; `EVICTED_BY_CONTEXT_WINDOW` via `context_window_retention_bytes` $\rightarrow$ `REHYDRATED_CONTEXT_WINDOW` full text) so compacted agents are never starved of source text.
+  - Attached `structural_anchor` (`start_line`, `end_line`, `total_lines`, comment-skipping `signature_preview`) to `UNCHANGED_IN_SESSION` responses, and added `agent_wake(after_compaction: true | compaction_epoch)` (`compaction_rehydration_armed`, `compaction_marked_evicted`).
+- **Universal Multi-Agent Parameter & URI Normalization**:
+  - `read_bundle` now accepts native parameter conventions across Codex, Claude Code, and Antigravity (`path` | `file_path` | `Path` | `TargetFile` | `file`, `start_line` | `StartLine` | `offset`, `end_line` | `EndLine` | `limit`, top-level single-file fallback, and `file://` URIs) and normalizes single-root workspace paths to identical canonical cache keys.
+  - `batch_edit` now accepts `path` | `file_path` | `Path` | `TargetFile` | `file`, `needle` | `old_string` | `old_text` | `Target` | `target`, `replacement` | `new_string` | `new_text` | `Replacement`, and `allow_multiple` | `replace_all` while preserving 7-stage atomic rollback.
+
+### Causal Multi-Agent Session Telemetry & Stratified Discovery (`src/session_telemetry.cpp`, `src/scale_view.cpp`)
+- **Codex Causal Attribution & Concurrency Detection**:
+  - Preserved `last_cat` across zero-delta `token_count` events so delayed `rate_limits.primary` updates attribute 5-hour quota deltas to the actual preceding tool turn rather than text/empty buckets; added fallback turn accounting for `token_count`-only rollouts and `token_accounting_crosscheck_ratio`.
+  - Eliminated false 5h window resets caused by $\pm 1\text{–}2\text{ s}$ `resets_at` jitter (`(rat - prev_resets_at) > 600 || (pp + 1.0 < prev_prim)`) and prevented double-counting when explicit `compacted` / `compaction` events precede a context token drop.
+  - Split `wait`/`poll` turns into `wait_pure_still_running_turns` vs `wait_after_large_output_turns` (`>10 KB` or `Warning: truncated output`), and added `.codex/sessions` sibling + batch timestamp overlap detection (`ISOLATED_SESSION_OBSERVED` vs `CONFOUNDED_CONCURRENT_SESSIONS` with `overlapping_sessions_count`).
+- **Claude Intra-File Tool Deduplication & Fork-Deduplicated Fleet Totals**:
+  - Added `seen_tool_use_ids` in `analyze_claude_file` (`duplicate_tool_use_blocks_skipped`) so repeated streaming `tool_use` blocks sharing an `id` are counted once, preserved `edited_since_read` across `compact_boundary`, and added range-aware `post_compaction_reread` vs `post_compaction_new_range_read`.
+  - Added per-message `ClaudeMsgMetric` union aggregation across forked Claude transcripts, exposing `deduplicated_claude_totals` and `fleet_summary.deduplicated_totals` (eliminating `53.44%` fork token inflation observed across multi-fork real transcripts).
+- **Antigravity Range-Aware Post-Compaction Taxonomy & GUI View 34**:
+  - Preserved `edited_since_read` across `CHECKPOINT`, added `ranges_since_cp` + `>=50%` line-overlap classification (`post_compaction_amnesia_reread` vs `post_compaction_new_range_read` vs `post_edit_reread`), added `verified_compactions` and `true_redundant_reread_pct`, supported both flat and nested `metadata.token_usage` / `planner_response.tool_calls` schemas, and surfaced `quota_confidence` and post-compaction range breakdowns in `session_audit(list|summary)` and Win32 GUI View 34 (`src/scale_view.cpp`).
+- **Stratified Corpus Discovery (`sampling: "stratified"`) & Session Distributions**:
+  - Added `strata_inventory` (`small_lt_1mb`, `medium_1_to_15mb`, `large_ge_15mb`) and round-robin `sampling: "stratified"` in `session_audit(discover)` to eliminate heavy-tail top-$N$ bias, plus `session_distributions` (`p50`/`p90`/`p99`/`max`) in `fleet_summary`.
+
+### Deterministic Multi-Threaded Search & Verified Release Provenance (`src/file_toolkit.cpp`, `CMakeLists.txt`, `cmake/write_build_receipt.cmake`, `resources/version.rc.in`, `resources/app.manifest`, `scripts/publish-stable.ps1`, `scripts/package-release.ps1`, `tests/gui_lifecycle.cpp`)
+- **Lock-Free Deterministic `search_pattern`**: Replaced mutex-contended worker appends with per-thread `FileHitRecord` buffers sorted deterministically by `(cand_idx)` after `join()`, guaranteeing 100% reproducible truncated match ordering across runs, and raised candidate paging to configurable `max_candidate_files` (default `100,000`, max `500,000`) with explicit `candidates_capped` reporting.
+- **Cryptographic Build Provenance Receipt & Win32 PE Version Resources**:
+  - Unified `CMakeLists.txt` (`VERSION 3.3.0`), `resources/version.rc.in` (`FILEVERSION 3,3,0,0` / `ProductVersion "3.3.0"`), `resources/app.manifest` (`3.3.0.0`), canonical `migratool-cli.exe` / `Migratool.exe` outputs with synchronized `-0.3.exe` compatibility aliases, and `cmake/write_build_receipt.cmake` (`build-receipt.json` binding `version`, `build_id`, `source_sha256`, `git_commit_sha`, `working_tree_clean`, and SHA-256 of all 4 executables).
+  - Hardened `scripts/publish-stable.ps1` and `scripts/package-release.ps1` to verify `build-receipt.json`, clean `HEAD` commit alignment, PE `FileVersion`, and artifact SHA-256 hashes prior to activation; updated `tests/gui_lifecycle.cpp` to accept both `Migratool.exe` and `Migratool-0.3.exe`.
+
+### Verification
+- Clean MSVC 14.44 C++23 (`/W4`) + Ninja + `.NET` Release build (`0` errors, `0` warnings).
+- **24/24 CTest suites passing in a single unbroken Release run (`496.45 s`)**, including expanded `#24 session_telemetry_and_acceleration` (**`234` checks**, +52 new `v3.3.0` positive/negative/regression checks), `#14 gui_acceptance` (`317` checks), `#18 fs_organize_and_usn_regression` (`135` checks), `#9 gateway` (`80` checks), and `#8 core` (`68` checks).
+- Validated on a real `4.15 GB` multi-agent corpus (`904` JSONL transcripts across Codex, Claude Code, and Antigravity) at **`172.58 MB/s`** (Top 12, `1,207.17 MB` in `6,995 ms`) and **`167.00 MB/s`** (27-session stratified sample).
+
+---
+
 ## [3.2.0] - 2026-11-30 — Agent Acceleration, Native Telemetry Engine, WIC Visual Audit, Compact MCP & Watcher Hardening
 
 ### Universal Streaming Agent Session Telemetry & Host Readiness (`include/migratool/session_telemetry.hpp`, `src/session_telemetry.cpp`, `tests/session_telemetry_tests.cpp`)

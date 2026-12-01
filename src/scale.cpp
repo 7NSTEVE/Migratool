@@ -17,7 +17,7 @@ namespace mt {
 namespace {
 std::string lower(std::string s){std::transform(s.begin(),s.end(),s.begin(),[](unsigned char c){return static_cast<char>(tolower(c));});return s;}
 std::string self_path(){std::wstring value(32768,L'\0');auto n=GetModuleFileNameW(nullptr,value.data(),static_cast<DWORD>(value.size()));value.resize(n);return utf8(value);}
-std::string worker_path(){for(const auto* name:{L"migratool-cli-0.3.exe",L"migratool-cli.exe"}){auto p=executable_dir()/name;if(fs::exists(p))return path_text(p);}throw std::runtime_error("COORDINATOR_EXECUTABLE_MISSING");}
+std::string worker_path(){for(const auto* name:{L"migratool-cli.exe",L"migratool-cli-0.3.exe"}){auto p=executable_dir()/name;if(fs::exists(p))return path_text(p);}throw std::runtime_error("COORDINATOR_EXECUTABLE_MISSING");}
 std::wstring coordinator_name(const Project& p){return L"Local\\MigratoolCoordinator_"+wide(sha256(lower(path_text(fs::weakly_canonical(p.state_dir())))).substr(0,32));}
 struct Handle {HANDLE h{};~Handle(){if(h&&h!=INVALID_HANDLE_VALUE)CloseHandle(h);}operator HANDLE()const{return h;}};
 Json safe_parse(const Json& j){return j.is_string()?Json::parse(j.get<std::string>()):j;}
@@ -425,7 +425,7 @@ COMMIT;
 
 Json build_identity(){
     static const Json value=[](){Json out={{"version",MIGRATOOL_VERSION},{"build_id",MIGRATOOL_BUILD_ID},{"source_sha256",MIGRATOOL_SOURCE_SHA256},
-        {"executable",self_path()},{"catalog_schema",6}};try{out["binary_sha256"]=hash_file(fs::path(wide(self_path())));}catch(...){out["binary_sha256"]=nullptr;}return out;}();return value;
+        {"git_commit",MIGRATOOL_GIT_COMMIT},{"executable",self_path()},{"catalog_schema",6}};try{out["binary_sha256"]=hash_file(fs::path(wide(self_path())));}catch(...){out["binary_sha256"]=nullptr;}return out;}();return value;
 }
 
 bool scale_enabled(const Project& p,Database& db){

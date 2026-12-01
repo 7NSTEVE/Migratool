@@ -49,7 +49,7 @@ Json agent_tools(const std::string& profile="full");
 Json agent_batch(const Project&,const Json&);
 Json query_page(const Project&,Database&,const Json&);
 int mcp_server(const Project&);
-int mcp_server(const std::optional<Project>& initial_project, const std::string& profile="full", bool compact_wire=false);
+int mcp_server(const std::optional<Project>& initial_project, const std::string& profile="full", bool compact_wire=false, bool auto_cwd=false);
 class IndexWatcher {
     struct Impl;
     std::unique_ptr<Impl> impl_;

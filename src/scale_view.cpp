@@ -846,6 +846,14 @@ struct ScaleView::Impl {
                 +L" · Relectura: "+wide(human("reread_pct",item.value("reread_pct",0.0)))
                 +L" · Sin edición: "+wide(human("non_edit_turn_pct",item.value("non_edit_turn_pct",0.0)))
                 +L" · Migratool: "+std::to_wstring(item.value("migratool_calls",int64_t{0}))+L"\r\n";
+            if(item.contains("quota_confidence")&&!str_or(item,"quota_confidence").empty()){
+                value+=L"Confianza cuota: "+wide(str_or(item,"quota_confidence"));
+                if(item.contains("true_amnesia_rereads")||item.contains("new_range_after_cp"))
+                    value+=L" · Post-compactación: "+std::to_wstring(item.value("true_amnesia_rereads",int64_t{0}))+L" mismo rango · "+std::to_wstring(item.value("new_range_after_cp",int64_t{0}))+L" rango nuevo";
+                value+=L"\r\n";
+            } else if(item.contains("true_amnesia_rereads")||item.contains("new_range_after_cp")){
+                value+=L"Post-compactación: "+std::to_wstring(item.value("true_amnesia_rereads",int64_t{0}))+L" mismo rango · "+std::to_wstring(item.value("new_range_after_cp",int64_t{0}))+L" rango nuevo\r\n";
+            }
             value+=L"Tokens exactos — Entrada: "+ui::number(std::to_wstring(item.value("input_tokens",int64_t{0})),0)
                 +L" · Lectura caché: "+ui::number(std::to_wstring(item.value("cache_read_tokens",int64_t{0})),0)
                 +L" · Salida: "+ui::number(std::to_wstring(item.value("output_tokens",int64_t{0})),0)

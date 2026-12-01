@@ -113,6 +113,129 @@ fs::path default_workspaces_root() {
     return fs::temp_directory_path() / L"Migratool" / L"workspaces";
 }
 
+namespace {
+
+bool is_unsafe_auto_workspace_dir(const fs::path& dir) {
+    if (dir.empty()) return true;
+    const fs::path canon = canonical_win32_path(dir);
+    if (canon.empty() || canon == canon.root_path()) return true; // Never auto-bind volume root like C:\ or E:\!
+    const std::string low = lower_ws(path_text(canon));
+    wchar_t win_buf[MAX_PATH]{};
+    if (GetWindowsDirectoryW(win_buf, MAX_PATH) > 0) {
+        const std::string wlow = lower_ws(path_text(canonical_win32_path(fs::path(win_buf))));
+        if (!wlow.empty() && (low == wlow || low.starts_with(wlow + "/") || low.starts_with(wlow + "\\"))) return true;
+    }
+    const std::string tlow = lower_ws(path_text(canonical_win32_path(fs::temp_directory_path())));
+    if (!tlow.empty() && low == tlow) return true;
+    return false;
+}
+
+fs::path find_enclosing_workspace_dir(const fs::path& start_path) {
+    std::error_code ec;
+    fs::path cur = fs::is_directory(native_path(start_path), ec) ? start_path : start_path.parent_path();
+    cur = canonical_win32_path(cur);
+    if (cur.empty()) return {};
+
+    // 1. Check if already inside a registered workspace root
+    auto reg = registered_projects();
+    for (const auto& proj : reg.value("projects", Json::array())) {
+        if (!proj.value("available", false)) continue;
+        const std::string ppath = proj.value("path", "");
+        if (ppath.empty()) continue;
+        try {
+            auto loaded = Project::load(fs::path(wide(ppath)));
+            for (const auto& r : loaded.config.value("roots", Json::array())) {
+                const fs::path rdir = loaded.resolve(r.value("path", ""));
+                if (is_path_within_dir(cur, rdir, true, false)) {
+                    return rdir;
+                }
+            }
+        } catch (...) {}
+    }
+
+    // 2. Walk ancestors looking for migration.json or .git
+    fs::path probe = cur;
+    while (!probe.empty() && probe != probe.root_path()) {
+        if (fs::is_regular_file(native_path(probe / L"migration.json"), ec) ||
+            fs::exists(native_path(probe / L".git"), ec)) {
+            return probe;
+        }
+        fs::path parent = probe.parent_path();
+        if (parent.empty() || parent == probe) break;
+        probe = parent;
+    }
+    return is_unsafe_auto_workspace_dir(cur) ? fs::path{} : cur;
+}
+
+} // namespace
+
+fs::path resolve_project_selector_or_dir(const std::string& selector, bool auto_register_dir, bool sync_on_create) {
+    if (selector.empty()) throw std::runtime_error("Selector de proyecto vacío");
+    std::string cleaned = selector;
+    // Strip file:// or file:/// URI prefix sent by MCP initialize rootUri/workspaceFolders
+    if (lower_ws(cleaned).starts_with("file:///")) {
+        cleaned = cleaned.substr(8);
+        // Decode basic %20 / %3A URI escapes
+        std::string dec;
+        dec.reserve(cleaned.size());
+        for (size_t i = 0; i < cleaned.size(); ++i) {
+            if (cleaned[i] == '%' && i + 2 < cleaned.size() &&
+                std::isxdigit(static_cast<unsigned char>(cleaned[i + 1])) &&
+                std::isxdigit(static_cast<unsigned char>(cleaned[i + 2]))) {
+                char hex[3] = {cleaned[i + 1], cleaned[i + 2], 0};
+                dec.push_back(static_cast<char>(std::strtol(hex, nullptr, 16)));
+                i += 2;
+            } else {
+                dec.push_back(cleaned[i]);
+            }
+        }
+        cleaned = std::move(dec);
+    } else if (lower_ws(cleaned).starts_with("file://")) {
+        cleaned = cleaned.substr(7);
+    }
+
+    fs::path maybe(wide(cleaned));
+    std::error_code ec;
+    if (maybe.is_absolute() && fs::is_regular_file(native_path(maybe), ec)) {
+        return canonical_win32_path(maybe);
+    }
+    if (maybe.is_absolute() && fs::is_directory(native_path(maybe), ec)) {
+        const fs::path canon_dir = canonical_win32_path(maybe);
+        if (fs::is_regular_file(native_path(canon_dir / L"migration.json"), ec)) {
+            return canon_dir / L"migration.json";
+        }
+        const std::string slug = slugify(utf8(canon_dir.filename().wstring()));
+        const std::string hash8 = sha256(lower_ws(path_text(canon_dir))).substr(0, 10);
+        const fs::path ext_json = default_workspaces_root() / wide(slug + "-" + hash8) / L"workspace.json";
+        if (fs::is_regular_file(native_path(ext_json), ec)) {
+            return ext_json;
+        }
+        try {
+            return find_registered_workspace_path(path_text(canon_dir));
+        } catch (...) {}
+        if (auto_register_dir) {
+            if (is_unsafe_auto_workspace_dir(canon_dir)) {
+                throw std::runtime_error("WORKSPACE_ROOT_UNSAFE: no se permite auto-activar raíz de volumen o directorio del sistema: " + selector);
+            }
+            fs::path out_file;
+            tool_activate_workspace({{"path", path_text(canon_dir)}, {"mode", "workspace"}, {"sync", sync_on_create}}, &out_file);
+            if (!out_file.empty()) return out_file;
+        }
+    }
+    return find_registered_workspace_path(cleaned);
+}
+
+fs::path infer_project_from_target_path(const std::string& raw_target_path, bool sync_on_create) {
+    if (raw_target_path.empty()) return {};
+    fs::path tp(wide(raw_target_path));
+    if (!tp.is_absolute()) return {};
+    std::error_code ec;
+    if (!fs::exists(native_path(tp), ec) && !fs::exists(native_path(tp.parent_path()), ec)) return {};
+    const fs::path root_dir = find_enclosing_workspace_dir(tp);
+    if (root_dir.empty() || is_unsafe_auto_workspace_dir(root_dir)) return {};
+    return resolve_project_selector_or_dir(path_text(root_dir), true, sync_on_create);
+}
+
 Json tool_activate_workspace(const Json& args, fs::path* out_project_file, Log log, Cancel* cancel) {
     const std::string raw = args.at("path").get<std::string>();
     if (raw.empty()) throw std::runtime_error("activate_workspace requiere path");

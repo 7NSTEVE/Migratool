@@ -3,6 +3,7 @@
 #include "migratool/gateway.hpp"
 #include "migratool/session_telemetry.hpp"
 #include "migratool/visual_audit.hpp"
+#include "migratool/workspace_registry.hpp"
 #include <wincodec.h>
 #include <objbase.h>
 #include <filesystem>
@@ -678,6 +679,376 @@ int main(int argc, char** argv) {
             check(!lnk_batch["errors"].empty() && lnk_batch["errors"][0]["tool"] == "msvc_linker" &&
                   lnk_batch["errors"][0]["code"] == "LNK2019" && lnk_batch["errors"][0]["step_id"] == "lnk_fail",
                   "run_verified distills MSVC LNK2019 linker error and bubbles to top-level errors[]");
+        }
+
+        // =====================================================================
+        // 12. V3.3.0 MULTI-AGENT CAUSAL TELEMETRY, REHYDRATION, ALIASES & PROJECTLESS MCP
+        // =====================================================================
+        {
+            // 12a. Schema invariants: visual_audit in agent-os + run_verified command schema is NOT forced array
+            bool found_va_aos = false;
+            for (const auto& t : aos_tools) {
+                if (t.value("name", "") == "visual_audit") found_va_aos = true;
+            }
+            check(found_va_aos, "agent-os profile exposes visual_audit in tools/list");
+            for (const auto& prof_tools : {core_tools, full_tools}) {
+                for (const auto& t : prof_tools) {
+                    if (t.value("name", "") == "run_verified") {
+                        const auto& cmd_prop = t["inputSchema"]["properties"]["command"];
+                        check(!cmd_prop.contains("type") || cmd_prop["type"] != "array",
+                              "run_verified command schema accepts string or array (never array-only)");
+                    }
+                }
+            }
+
+            // 12b. Workspace auto-resolution (file:// URI, target-path inference, unsafe drive-root rejection)
+            std::string src_uri = "file:///" + path_text(temp_base);
+            for (char& ch : src_uri) if (ch == '\\') ch = '/';
+            fs::path resolved_proj_path = resolve_project_selector_or_dir(src_uri);
+            Project resolved_from_uri = Project::load(resolved_proj_path);
+            check(canonical_win32_path(resolved_from_uri.directory()) == canonical_win32_path(temp_base),
+                  "resolve_project_selector_or_dir decodes file:// URI and binds migration.json");
+
+            fs::path inferred_proj = infer_project_from_target_path(path_text(temp_base / L"src" / L"math.cpp"));
+            check(!inferred_proj.empty() && fs::is_regular_file(inferred_proj, ec),
+                  "infer_project_from_target_path discovers enclosing workspace from target file");
+
+            bool rejected_drive_root = false;
+            try {
+                (void)resolve_project_selector_or_dir("C:\\");
+            } catch (const std::exception& ex) {
+                rejected_drive_root = std::string(ex.what()).find("WORKSPACE_ROOT_UNSAFE") != std::string::npos;
+            }
+            check(rejected_drive_root, "resolve_project_selector_or_dir rejects unsafe filesystem drive root");
+
+            // 12c. 3-state compaction-safe session cache + structural_anchor + cross-agent aliases
+            Database db(p);
+            std::string math_uri = "file:///" + path_text(temp_base / L"src" / L"math.cpp");
+            for (char& ch : math_uri) if (ch == '\\') ch = '/';
+
+            auto rb_v33_1 = tool_read_bundle(p, db, {
+                {"session_id", "sess-v33"},
+                {"Path", math_uri},
+                {"StartLine", 40},
+                {"EndLine", 50}
+            });
+            check(rb_v33_1["items"][0]["status"] == "OK", "top-level Antigravity Path/StartLine/EndLine + file:// URI read OK");
+
+            auto rb_v33_2 = tool_read_bundle(p, db, {
+                {"session_id", "sess-v33"},
+                {"items", Json::array({{{"file_path", "math.cpp"}, {"offset", 40}, {"limit", 11}}})}
+            });
+            check(rb_v33_2["items"][0]["status"] == "UNCHANGED_IN_SESSION",
+                  "Claude file_path/offset/limit maps to identical canonical slice [40..50] in session_read_cache");
+            check(rb_v33_2["items"][0].contains("structural_anchor") &&
+                  rb_v33_2["items"][0]["structural_anchor"]["signature_preview"].get<std::string>().find("helper_alpha") != std::string::npos,
+                  "UNCHANGED_IN_SESSION includes structural_anchor signature for zero-amnesia orientation");
+
+            auto wake_cp = tool_agent_wake(p, db, {{"session_id", "sess-v33"}, {"after_compaction", true}});
+            check(wake_cp.value("compaction_rehydration_armed", false) &&
+                  wake_cp.value("compaction_marked_evicted", int64_t{0}) >= 1,
+                  "agent_wake(after_compaction:true) marks prior session reads evicted from active LLM context");
+
+            auto rb_v33_rehyd = tool_read_bundle(p, db, {
+                {"session_id", "sess-v33"},
+                {"Path", "math.cpp"},
+                {"StartLine", 40},
+                {"EndLine", 50}
+            });
+            check(rb_v33_rehyd["items"][0]["status"] == "REHYDRATED_AFTER_COMPACTION" &&
+                  rb_v33_rehyd["items"][0]["content"].get<std::string>().find("helper_alpha") != std::string::npos,
+                  "post-compaction read rehydrates full content instead of starving compacted agent");
+
+            // Push cumulative session bytes past a small retention window (200 B) and verify REHYDRATED_CONTEXT_WINDOW
+            (void)tool_read_bundle(p, db, {
+                {"session_id", "sess-v33"},
+                {"paths", Json::array({"math.cpp"})}
+            });
+            auto rb_v33_win = tool_read_bundle(p, db, {
+                {"session_id", "sess-v33"},
+                {"context_window_retention_bytes", 200},
+                {"Path", "math.cpp"},
+                {"StartLine", 40},
+                {"EndLine", 50}
+            });
+            check(rb_v33_win["items"][0]["status"] == "REHYDRATED_CONTEXT_WINDOW" &&
+                  !rb_v33_win["items"][0]["content"].get<std::string>().empty(),
+                  "evicted old read outside context_window_retention_bytes auto-rehydrates full content");
+
+            // Cross-agent batch_edit aliases (Claude old_string/new_string + Antigravity Target/Replacement) + atomic negative test
+            const fs::path alias_file = temp_base / L"src" / L"alias_edit.cpp";
+            write_text(alias_file, "int a = 1;\nint b = 2;\n");
+            auto be_ok = tool_batch_edit(p, db, {
+                {"edits", Json::array({
+                    {{"file_path", "alias_edit.cpp"}, {"old_string", "int a = 1;"}, {"new_string", "int a = 10;"}},
+                    {{"Path", math_uri.substr(0, math_uri.rfind('/')) + "/alias_edit.cpp"}, {"Target", "int b = 2;"}, {"Replacement", "int b = 20;"}}
+                })}
+            });
+            check(be_ok.value("ok", false) && read_text(alias_file, 4096) == "int a = 10;\nint b = 20;\n",
+                  "batch_edit accepts Claude and Antigravity parameter aliases + file:// URI");
+
+            bool be_rolled_back = false;
+            try {
+                auto be_fail = tool_batch_edit(p, db, {
+                    {"edits", Json::array({
+                        {{"file_path", "alias_edit.cpp"}, {"old_string", "int a = 10;"}, {"new_string", "int a = 999;"}},
+                        {{"Path", "alias_edit.cpp"}, {"Target", "NON_EXISTENT_NEEDLE_XYZ"}, {"Replacement", "noop"}}
+                    })}
+                });
+                be_rolled_back = !be_fail.value("ok", true);
+            } catch (...) {
+                be_rolled_back = true;
+            }
+            check(be_rolled_back && read_text(alias_file, 4096) == "int a = 10;\nint b = 20;\n",
+                  "batch_edit rolls back atomically when a subsequent edit needle is missing");
+
+            // 12d. Causal Codex telemetry: delayed token_count, resets_at jitter vs +5h rollover, single-counted compaction, wait split & concurrency
+            const fs::path cx_dir = temp_base / L"codex_concurrent";
+            fs::create_directories(cx_dir, ec);
+            const fs::path cx_a = cx_dir / L"rollout-a.jsonl";
+            const fs::path cx_b = cx_dir / L"rollout-b.jsonl";
+            const fs::path cx_isolated = temp_base / L"logs" / L"rollout-isolated.jsonl";
+
+            write_text(cx_a,
+                "{\"timestamp\":\"2026-11-30T10:00:00Z\",\"type\":\"session_meta\",\"payload\":{\"base_instructions\":\"ok\"}}\n"
+                // Turn 1: exec -> zero-delta token_count -> delayed positive token_count (+2s resets_at jitter = NO reset!)
+                "{\"timestamp\":\"2026-11-30T10:01:00Z\",\"type\":\"response_item\",\"payload\":{\"type\":\"custom_tool_call\",\"name\":\"exec\",\"input\":\"tools.exec_command({cmd:\\\"ninja\\\"})\\n\"}}\n"
+                "{\"timestamp\":\"2026-11-30T10:01:02Z\",\"type\":\"response_item\",\"payload\":{\"type\":\"custom_tool_call_output\",\"output\":\"Warning: truncated output\\nScript running with cell ID c1\\n\"}}\n"
+                "{\"timestamp\":\"2026-11-30T10:01:03Z\",\"type\":\"event_msg\",\"payload\":{\"type\":\"token_count\",\"info\":{\"total_token_usage\":{\"input_tokens\":0,\"cached_input_tokens\":0,\"output_tokens\":0,\"reasoning_output_tokens\":0},\"last_token_usage\":{\"input_tokens\":0,\"output_tokens\":0}},\"rate_limits\":{\"primary\":{\"used_percent\":10.0,\"resets_at\":1800000000}}}}\n"
+                "{\"timestamp\":\"2026-11-30T10:01:04Z\",\"type\":\"event_msg\",\"payload\":{\"type\":\"token_count\",\"info\":{\"total_token_usage\":{\"input_tokens\":50000,\"cached_input_tokens\":40000,\"output_tokens\":500,\"reasoning_output_tokens\":100},\"last_token_usage\":{\"input_tokens\":50000,\"output_tokens\":500}},\"rate_limits\":{\"primary\":{\"used_percent\":14.0,\"resets_at\":1800000002}}}}\n"
+                // Turn 2: wait after truncated output + explicit compaction + token drop (single compaction!) + real +18000s 5h reset!
+                "{\"timestamp\":\"2026-11-30T10:02:00Z\",\"type\":\"response_item\",\"payload\":{\"type\":\"function_call\",\"name\":\"wait\",\"arguments\":\"{\\\"yield_time_ms\\\":5000}\"}}\n"
+                "{\"timestamp\":\"2026-11-30T10:02:05Z\",\"type\":\"response_item\",\"payload\":{\"type\":\"function_call_output\",\"output\":\"Script running with cell ID c1\\nOutput:\\n\"}}\n"
+                "{\"timestamp\":\"2026-11-30T10:02:06Z\",\"type\":\"compaction\",\"payload\":{}}\n"
+                "{\"timestamp\":\"2026-11-30T10:02:07Z\",\"type\":\"event_msg\",\"payload\":{\"type\":\"token_count\",\"info\":{\"total_token_usage\":{\"input_tokens\":65000,\"cached_input_tokens\":50000,\"output_tokens\":700,\"reasoning_output_tokens\":150},\"last_token_usage\":{\"input_tokens\":15000,\"output_tokens\":200}},\"rate_limits\":{\"primary\":{\"used_percent\":2.0,\"resets_at\":1800018002}}}}\n"
+                // Turn 3: pure still-running wait
+                "{\"timestamp\":\"2026-11-30T10:03:00Z\",\"type\":\"response_item\",\"payload\":{\"type\":\"function_call\",\"name\":\"wait\",\"arguments\":\"{\\\"yield_time_ms\\\":5000}\"}}\n"
+                "{\"timestamp\":\"2026-11-30T10:03:05Z\",\"type\":\"response_item\",\"payload\":{\"type\":\"function_call_output\",\"output\":\"Script completed\\n\"}}\n"
+                "{\"timestamp\":\"2026-11-30T10:03:06Z\",\"type\":\"event_msg\",\"payload\":{\"type\":\"token_count\",\"info\":{\"total_token_usage\":{\"input_tokens\":80000,\"cached_input_tokens\":62000,\"output_tokens\":800,\"reasoning_output_tokens\":180},\"last_token_usage\":{\"input_tokens\":15000,\"output_tokens\":100}},\"rate_limits\":{\"primary\":{\"used_percent\":5.0,\"resets_at\":1800018002}}}}\n");
+
+            write_text(cx_b,
+                "{\"timestamp\":\"2026-11-30T10:01:30Z\",\"type\":\"session_meta\",\"payload\":{\"base_instructions\":\"concurrent\"}}\n"
+                "{\"timestamp\":\"2026-11-30T10:02:30Z\",\"type\":\"event_msg\",\"payload\":{\"type\":\"token_count\",\"info\":{\"total_token_usage\":{\"input_tokens\":10000,\"cached_input_tokens\":5000,\"output_tokens\":100,\"reasoning_output_tokens\":20},\"last_token_usage\":{\"input_tokens\":10000,\"output_tokens\":100}},\"rate_limits\":{\"primary\":{\"used_percent\":12.0,\"resets_at\":1800000002}}}}\n");
+
+            write_text(cx_isolated,
+                "{\"timestamp\":\"2026-11-30T14:00:00Z\",\"type\":\"session_meta\",\"payload\":{\"base_instructions\":\"isolated\"}}\n"
+                "{\"timestamp\":\"2026-11-30T14:05:00Z\",\"type\":\"event_msg\",\"payload\":{\"type\":\"token_count\",\"info\":{\"total_token_usage\":{\"input_tokens\":8000,\"cached_input_tokens\":4000,\"output_tokens\":100,\"reasoning_output_tokens\":10},\"last_token_usage\":{\"input_tokens\":8000,\"output_tokens\":100}},\"rate_limits\":{\"primary\":{\"used_percent\":20.0,\"resets_at\":1800036000}}}}\n");
+
+            auto cx_batch = tool_session_audit(std::optional<Project>(p), &db, {
+                {"action", "analyze"},
+                {"paths", Json::array({path_text(cx_a), path_text(cx_b), path_text(cx_isolated)})},
+                {"force", true}
+            });
+            const auto& cxa_rep = cx_batch["sessions"][0];
+            const auto& cxi_rep = cx_batch["sessions"][2];
+            check(cxa_rep["turn_categories"].contains("exec_read_run_cmd") &&
+                  cxa_rep["turn_categories"]["exec_read_run_cmd"]["input_tokens"].get<int64_t>() == 50000 &&
+                  cxa_rep["turn_categories"]["exec_read_run_cmd"]["quota_pct_delta"].get<double>() == 4.0,
+                  "Codex delayed token_count after delta=0 attributes tokens and +4.0% quota delta to exec_read_run_cmd");
+            check(cxa_rep["quota_5h"]["resets_observed"].get<int>() == 1,
+                  "Codex ignores +-2s resets_at jitter and detects exact +18000s 5h window reset");
+            check(cxa_rep["compactions"].get<int>() == 1,
+                  "Codex explicit compaction + immediate token drop counted once (no double counting)");
+            check(cxa_rep["codex_execution"]["wait_after_large_output_turns"].get<int>() == 1 &&
+                  cxa_rep["codex_execution"]["wait_pure_still_running_turns"].get<int>() == 1,
+                  "Codex splits wait_after_large_output_turns vs wait_pure_still_running_turns");
+            check(cxa_rep["quota_5h"]["concurrent_sessions_detected"].get<bool>() &&
+                  cxa_rep["quota_5h"]["attribution_confidence"] == "CONFOUNDED_CONCURRENT_SESSIONS",
+                  "Codex overlapping session timestamps flagged as CONFOUNDED_CONCURRENT_SESSIONS");
+            check(cxi_rep["quota_5h"]["attribution_confidence"] == "ISOLATED_SESSION_OBSERVED",
+                  "Non-overlapping Codex session verified as ISOLATED_SESSION_OBSERVED");
+
+            auto list_tel = tool_session_audit(std::optional<Project>(p), &db, {{"action", "list"}, {"limit", 10}});
+            check(!list_tel["items"].empty() && list_tel["items"][0].contains("quota_confidence"),
+                  "session_audit(list) surfaces lightweight quota_confidence for GUI View 34");
+
+            // 12e. Claude intra-file duplicate tool_use.id dedup + cross-fork deduplicated_totals
+            const fs::path cl_dup1 = temp_base / L"logs" / L"claude_fork1.jsonl";
+            const fs::path cl_dup2 = temp_base / L"logs" / L"claude_fork2.jsonl";
+            write_text(cl_dup1,
+                "{\"type\":\"assistant\",\"message\":{\"id\":\"msg_f_shared\",\"model\":\"claude-opus-4-6\",\"usage\":{\"input_tokens\":2000,\"cache_creation_input_tokens\":500,\"cache_read_input_tokens\":10000,\"output_tokens\":150},\"content\":[{\"type\":\"tool_use\",\"id\":\"toolu_same_1\",\"name\":\"Read\",\"input\":{\"file_path\":\"src/math.cpp\",\"offset\":1,\"limit\":20}}]}}\n"
+                "{\"type\":\"assistant\",\"message\":{\"id\":\"msg_f_shared\",\"model\":\"claude-opus-4-6\",\"usage\":{\"input_tokens\":2000,\"cache_creation_input_tokens\":500,\"cache_read_input_tokens\":10000,\"output_tokens\":300},\"content\":[{\"type\":\"tool_use\",\"id\":\"toolu_same_1\",\"name\":\"Read\",\"input\":{\"file_path\":\"src/math.cpp\",\"offset\":1,\"limit\":20}}]}}\n"
+                "{\"type\":\"system\",\"subtype\":\"compact_boundary\"}\n"
+                "{\"type\":\"assistant\",\"message\":{\"id\":\"msg_f_b1\",\"model\":\"claude-opus-4-6\",\"usage\":{\"input_tokens\":1000,\"cache_creation_input_tokens\":100,\"cache_read_input_tokens\":4000,\"output_tokens\":100},\"content\":[{\"type\":\"tool_use\",\"id\":\"toolu_new_range\",\"name\":\"Read\",\"input\":{\"file_path\":\"src/math.cpp\",\"offset\":80,\"limit\":25}}]}}\n");
+            write_text(cl_dup2,
+                "{\"type\":\"assistant\",\"message\":{\"id\":\"msg_f_shared\",\"model\":\"claude-opus-4-6\",\"usage\":{\"input_tokens\":2000,\"cache_creation_input_tokens\":500,\"cache_read_input_tokens\":10000,\"output_tokens\":300},\"content\":[{\"type\":\"tool_use\",\"id\":\"toolu_same_1\",\"name\":\"Read\",\"input\":{\"file_path\":\"src/math.cpp\",\"offset\":1,\"limit\":20}}]}}\n");
+
+            auto cl_v33 = tool_session_audit(std::nullopt, nullptr, {
+                {"action", "analyze"},
+                {"paths", Json::array({path_text(cl_dup1), path_text(cl_dup2)})}
+            });
+            check(cl_v33["sessions"][0]["duplicate_tool_use_blocks_skipped"].get<int>() == 1 &&
+                  cl_v33["sessions"][0]["total_tool_calls"].get<int>() == 2,
+                  "Claude deduplicates repeated streaming tool_use.id blocks within transcript");
+            check(cl_v33["sessions"][0]["read_taxonomy"].value("post_compaction_new_range_read", 0) == 1 &&
+                  cl_v33["sessions"][0]["read_taxonomy"].value("post_compaction_reread", 0) == 0,
+                  "Claude distinguishes post_compaction_new_range_read from true same-range amnesia reread");
+            check(cl_v33["fleet_summary"].contains("deduplicated_totals") &&
+                  cl_v33["fleet_summary"]["deduplicated_totals"]["input_tokens"].get<int64_t>() == 3000 &&
+                  cl_v33["fleet_summary"]["input_tokens"].get<int64_t>() == 5000,
+                  "fleet_summary.deduplicated_totals eliminates 2000 fork-duplicated Claude input tokens");
+
+            // 12f. Antigravity post-edit across CHECKPOINT + range-aware post-compaction taxonomy
+            const fs::path ag_v33 = temp_base / L"logs" / L"agy_v33_transcript_full.jsonl";
+            write_text(ag_v33,
+                "{\"step_index\":1,\"type\":\"PLANNER_RESPONSE\",\"planner_response\":{\"tool_calls\":["
+                "{\"name\":\"read_file\",\"arguments\":{\"Path\":\"src/edited.cpp\",\"StartLine\":1,\"EndLine\":40}},"
+                "{\"name\":\"edit_file\",\"arguments\":{\"Path\":\"src/edited.cpp\",\"Target\":\"a\",\"Replacement\":\"b\"}},"
+                "{\"name\":\"read_file\",\"arguments\":{\"Path\":\"src/ranged.cpp\",\"StartLine\":1,\"EndLine\":40}}"
+                "]},\"metadata\":{\"model\":\"MODEL_PLACEHOLDER_M47\",\"token_usage\":{\"input_tokens\":60000,\"cache_read_tokens\":10000,\"output_tokens\":400}}}\n"
+                "{\"step_index\":2,\"type\":\"CHECKPOINT\",\"metadata\":{\"token_usage\":{\"input_tokens\":60000,\"cache_read_tokens\":10000,\"output_tokens\":800}}}\n"
+                "{\"step_index\":3,\"type\":\"PLANNER_RESPONSE\",\"planner_response\":{\"tool_calls\":["
+                "{\"name\":\"read_file\",\"arguments\":{\"Path\":\"src/edited.cpp\",\"StartLine\":1,\"EndLine\":40}},"
+                "{\"name\":\"read_file\",\"arguments\":{\"Path\":\"src/ranged.cpp\",\"StartLine\":120,\"EndLine\":160}},"
+                "{\"name\":\"read_file\",\"arguments\":{\"Path\":\"src/ranged.cpp\",\"StartLine\":5,\"EndLine\":35}}"
+                "]},\"metadata\":{\"model\":\"MODEL_PLACEHOLDER_M47\",\"token_usage\":{\"input_tokens\":15000,\"cache_read_tokens\":5000,\"output_tokens\":300}}}\n");
+
+            auto ag_rep = tool_session_audit(std::nullopt, nullptr, {{"action", "analyze"}, {"path", path_text(ag_v33)}});
+            check(ag_rep["verified_compactions"].get<int>() == 1, "Antigravity verifies >=30% context drop across CHECKPOINT");
+            check(ag_rep["read_taxonomy"].value("post_edit_reread", 0) == 1,
+                  "Antigravity preserves edited_since_read across CHECKPOINT (post_edit_reread == 1)");
+            check(ag_rep["read_taxonomy"].value("post_compaction_new_range_read", 0) == 1,
+                  "Antigravity classifies disjoint post-CHECKPOINT range [120..160] as post_compaction_new_range_read");
+            check(ag_rep["read_taxonomy"].value("post_compaction_amnesia_reread", 0) == 1,
+                  "Antigravity classifies >=50% overlapping post-CHECKPOINT range [5..35] as post_compaction_amnesia_reread");
+
+            // 12g. Stratified discovery across small (<1MB), medium (1..15MB), and large (>=15MB) strata
+            const fs::path strat_dir = temp_base / L"strat_corpus";
+            fs::create_directories(strat_dir, ec);
+            auto write_sized_codex = [&](const fs::path& fp, size_t target_bytes) {
+                std::string hdr = "{\"type\":\"session_meta\",\"payload\":{\"base_instructions\":\"s\"}}\n";
+                std::ofstream out(native_path(fp), std::ios::binary);
+                out.write(hdr.data(), static_cast<std::streamsize>(hdr.size()));
+                std::string pad_line = "{\"type\":\"note\",\"pad\":\"" + std::string(4000, 'x') + "\"}\n";
+                size_t written = hdr.size();
+                while (written < target_bytes) {
+                    out.write(pad_line.data(), static_cast<std::streamsize>(pad_line.size()));
+                    written += pad_line.size();
+                }
+            };
+            write_sized_codex(strat_dir / L"lg1.jsonl", 15 * 1048576 + 65536);
+            write_sized_codex(strat_dir / L"lg2.jsonl", 15 * 1048576 + 131072);
+            write_sized_codex(strat_dir / L"md1.jsonl", 1048576 + 32768);
+            write_sized_codex(strat_dir / L"sm1.jsonl", 16384);
+
+            auto disc_strat = tool_session_audit(std::nullopt, nullptr, {
+                {"action", "discover"},
+                {"dir", path_text(strat_dir)},
+                {"min_bytes", 1},
+                {"sampling", "stratified"},
+                {"limit", 3}
+            });
+            check(disc_strat["selected_count"].get<int>() == 3, "stratified discover selects 3 files");
+            bool has_lg = false, has_md = false, has_sm = false;
+            for (const auto& c : disc_strat["candidates"]) {
+                const std::string st = c.value("stratum", "");
+                if (st == "large_ge_15mb") has_lg = true;
+                if (st == "medium_1_to_15mb") has_md = true;
+                if (st == "small_lt_1mb") has_sm = true;
+            }
+            check(has_lg && has_md && has_sm, "stratified discover samples all 3 size strata without top-N heavy bias");
+
+            // 12h. Deterministic multi-threaded search_pattern ordering + candidates_capped
+            const fs::path det_dir = temp_base / L"src" / L"det_search";
+            fs::create_directories(det_dir, ec);
+            for (int i = 0; i < 24; ++i) {
+                char fn[32];
+                std::snprintf(fn, sizeof(fn), "det_%02d.txt", i);
+                write_text(det_dir / wide(fn), "line 1\nDET_ORDER_NEEDLE_" + std::to_string(i) + " SHARED_DET_TOKEN\n");
+            }
+            Json first_items;
+            for (int run = 0; run < 4; ++run) {
+                auto sr = tool_search_pattern(p, db, {
+                    {"pattern", "SHARED_DET_TOKEN"},
+                    {"path_prefix", "det_search"},
+                    {"limit", 10}
+                });
+                check(sr.contains("candidates_capped") && !sr["candidates_capped"].get<bool>(), "search_pattern reports candidates_capped=false");
+                check(sr["items"].size() == 10, "search_pattern respects limit=10");
+                if (run == 0) first_items = sr["items"];
+                else check(sr["items"] == first_items, "multi-threaded search_pattern returns 100% deterministic item order across runs");
+            }
+            check(first_items[0]["path"] == "det_search/det_00.txt" && first_items[9]["path"] == "det_search/det_09.txt",
+                  "search_pattern orders truncated hits deterministically by sorted candidate path");
+
+            // 12i. Live Projectless MCP Subprocess with initialize.rootUri + string command in run_verified
+            const fs::path cli = find_cli_exe(repo_root);
+            if (fs::is_regular_file(cli, ec)) {
+                SECURITY_ATTRIBUTES sa{sizeof(sa), nullptr, TRUE};
+                HANDLE r_in = nullptr, w_in = nullptr, r_out = nullptr, w_out = nullptr;
+                check(CreatePipe(&r_in, &w_in, &sa, 0) && CreatePipe(&r_out, &w_out, &sa, 0), "CreatePipe for rootUri MCP test");
+                SetHandleInformation(w_in, HANDLE_FLAG_INHERIT, 0);
+                SetHandleInformation(r_out, HANDLE_FLAG_INHERIT, 0);
+                HANDLE nul = CreateFileW(L"NUL", GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, &sa, OPEN_EXISTING, 0, nullptr);
+                STARTUPINFOW si{sizeof(si)};
+                si.dwFlags = STARTF_USESTDHANDLES;
+                si.hStdInput = r_in; si.hStdOutput = w_out; si.hStdError = nul;
+                PROCESS_INFORMATION pi{};
+                std::wstring cmd = quote_arg(cli.wstring()) + L" mcp --profile core --compact-wire";
+                const BOOL ok = CreateProcessW(cli.c_str(), cmd.data(), nullptr, nullptr, TRUE, CREATE_NO_WINDOW, nullptr, repo_root.c_str(), &si, &pi);
+                CloseHandle(r_in); CloseHandle(w_out); CloseHandle(nul);
+                check(ok != FALSE, "started projectless MCP for rootUri auto-binding test");
+                CloseHandle(pi.hThread);
+
+                std::string pending_buf;
+                auto mcp_write = [&](const Json& msg) {
+                    const std::string bytes = msg.dump() + "\n";
+                    DWORD wr = 0;
+                    check(WriteFile(w_in, bytes.data(), static_cast<DWORD>(bytes.size()), &wr, nullptr) && wr == bytes.size(), "MCP rootUri write");
+                };
+                auto mcp_read = [&]() -> Json {
+                    const auto start = GetTickCount64();
+                    while (GetTickCount64() - start < 15000) {
+                        const auto nl = pending_buf.find('\n');
+                        if (nl != std::string::npos) {
+                            auto ln = pending_buf.substr(0, nl);
+                            pending_buf.erase(0, nl + 1);
+                            return Json::parse(ln);
+                        }
+                        DWORD avail = 0;
+                        if (!PeekNamedPipe(r_out, nullptr, 0, nullptr, &avail, nullptr)) break;
+                        if (avail > 0) {
+                            char buf[8192];
+                            DWORD got = 0;
+                            if (ReadFile(r_out, buf, std::min<DWORD>(avail, sizeof(buf)), &got, nullptr) && got > 0) {
+                                pending_buf.append(buf, got);
+                            }
+                        } else {
+                            Sleep(10);
+                        }
+                    }
+                    throw std::runtime_error("MCP rootUri timeout");
+                };
+
+                mcp_write({
+                    {"jsonrpc", "2.0"}, {"id", 1}, {"method", "initialize"},
+                    {"params", {{"protocolVersion", "2025-11-25"}, {"rootUri", src_uri}, {"clientInfo", {{"name", "codex-test"}}}}}
+                });
+                auto ri = mcp_read();
+                check(ri["result"]["serverInfo"]["version"] == "3.3.0", "MCP serverInfo reports dynamic build version 3.3.0");
+                mcp_write({{"jsonrpc", "2.0"}, {"method", "notifications/initialized"}});
+
+                mcp_write({
+                    {"jsonrpc", "2.0"}, {"id", 2}, {"method", "tools/call"},
+                    {"params", {{"name", "read_bundle"}, {"arguments", {{"file_path", "alias_edit.cpp"}}}}}
+                });
+                auto r_rb = mcp_read();
+                check(!r_rb["result"].value("isError", true), "projectless MCP auto-bound via initialize.rootUri executes read_bundle");
+
+                mcp_write({
+                    {"jsonrpc", "2.0"}, {"id", 3}, {"method", "tools/call"},
+                    {"params", {{"name", "run_verified"}, {"arguments", {{"command", "echo MCP_STR_CMD_OK"}, {"allow_no_tests", true}}}}}
+                });
+                auto r_rv = mcp_read();
+                check(!r_rv["result"].value("isError", true), "MCP run_verified executes string command cleanly");
+                auto rv_body = Json::parse(r_rv["result"]["content"][0]["text"].get<std::string>());
+                check(rv_body.value("ok", false), "MCP run_verified string command returned ok=true");
+
+                CloseHandle(w_in);
+                if (WaitForSingleObject(pi.hProcess, 10000) != WAIT_OBJECT_0) TerminateProcess(pi.hProcess, 99);
+                CloseHandle(pi.hProcess);
+                CloseHandle(r_out);
+            }
         }
 
         fs::remove_all(temp_base, ec);

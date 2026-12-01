@@ -2,7 +2,7 @@
     [string]$BuildBinDir    = "",
     [string]$StableDir      = (Join-Path (Split-Path -Parent $PSScriptRoot) "release\stable\bin"),
     [string]$ExpectedCommit = "",
-    [string]$Version        = "3.1.0",
+    [string]$Version        = "",
     [switch]$AllowDirty
 )
 
@@ -42,19 +42,24 @@ if (-not [string]::IsNullOrWhiteSpace($ExpectedCommit)) {
 
 if ([string]::IsNullOrWhiteSpace($BuildBinDir)) {
     $candDelivery = Join-Path $RepoRoot "build\delivery\bin"
-    if (Test-Path (Join-Path $candDelivery "migratool-cli-0.3.exe")) {
+    if (Test-Path -LiteralPath (Join-Path $candDelivery "migratool-cli.exe") -PathType Leaf) {
         $BuildBinDir = $candDelivery
     } else {
-        throw "PUBLISH_BLOCKED_MISSING_BUILD: no se encontró build\delivery\bin\migratool-cli-0.3.exe. Pase -BuildBinDir explícitamente o ejecute cmake --build --preset release."
+        throw "PUBLISH_BLOCKED_MISSING_BUILD: no se encontró build\delivery\bin\migratool-cli.exe. Pase -BuildBinDir explícitamente o ejecute cmake --build --preset release."
     }
 }
 
 $BuildBinDir = [System.IO.Path]::GetFullPath($BuildBinDir)
 $StableDir   = [System.IO.Path]::GetFullPath($StableDir)
 
-$requiredFiles = @(
+$appFiles = @(
+    "migratool-cli.exe",
     "migratool-cli-0.3.exe",
-    "Migratool-0.3.exe",
+    "Migratool.exe",
+    "Migratool-0.3.exe"
+)
+$requiredFiles = $appFiles + @(
+    "build-receipt.json",
     "sqlite3.dll",
     "adapters\roslyn\RoslynAdapter.dll"
 )
@@ -64,6 +69,46 @@ foreach ($rel in $requiredFiles) {
     if (-not (Test-Path -LiteralPath $srcPath -PathType Leaf)) {
         throw "Falta binario requerido antes de publicar estable: $srcPath"
     }
+}
+
+$receipt = Get-Content -LiteralPath (Join-Path $BuildBinDir "build-receipt.json") -Raw | ConvertFrom-Json
+if ($receipt.schema -ne "migratool.build-receipt/1" -or $receipt.configuration -ne "Release" -or
+    $receipt.working_tree_clean -ne $true -or $receipt.git_commit_sha -notmatch '^[0-9a-f]{40}$' -or
+    $receipt.source_sha256 -notmatch '^[0-9a-f]{64}$' -or $receipt.version -notmatch '^\d+\.\d+\.\d+$') {
+    throw "PUBLISH_BLOCKED_BUILD_RECEIPT: se requiere el recibo de una compilación Release de un commit limpio."
+}
+if ($headSha -ne $receipt.git_commit_sha) {
+    throw "PUBLISH_BLOCKED_BUILD_COMMIT: el recibo identifica '$($receipt.git_commit_sha)' y HEAD es '$headSha'."
+}
+if ($Version -and $Version -ne $receipt.version) {
+    throw "PUBLISH_BLOCKED_VERSION_MISMATCH: se solicitó '$Version' y el recibo identifica '$($receipt.version)'."
+}
+$Version = $receipt.version
+$appHashes = @{}
+foreach ($rel in $appFiles) {
+    $path = Join-Path $BuildBinDir $rel
+    $expected = $receipt.artifacts.PSObject.Properties[$rel].Value
+    $actual = (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash.ToLowerInvariant()
+    if ($expected -notmatch '^[0-9a-f]{64}$' -or $actual -ne $expected) {
+        throw "PUBLISH_BLOCKED_BINARY_HASH: $rel no coincide con el recibo de compilación."
+    }
+    $metadata = [System.Diagnostics.FileVersionInfo]::GetVersionInfo($path)
+    if ($metadata.FileVersion -ne $Version -or $metadata.ProductVersion -ne $Version) {
+        throw "PUBLISH_BLOCKED_PE_VERSION: $rel no declara la versión '$Version'."
+    }
+    $appHashes[$rel] = $actual
+}
+foreach ($base in @("migratool-cli", "Migratool")) {
+    if ($appHashes["$base.exe"] -ne $appHashes["$base-0.3.exe"]) {
+        throw "PUBLISH_BLOCKED_ALIAS_HASH: $base y su alias histórico tienen huellas distintas."
+    }
+}
+$identity = & (Join-Path $BuildBinDir "migratool-cli.exe") --version | ConvertFrom-Json
+if ($LASTEXITCODE -ne 0 -or $identity.build.version -ne $Version -or
+    $identity.build.git_commit -ne $receipt.git_commit_sha -or $identity.build.build_id -ne $receipt.build_id -or
+    $identity.build.source_sha256 -ne $receipt.source_sha256 -or
+    $identity.build.binary_sha256 -ne $appHashes["migratool-cli.exe"]) {
+    throw "PUBLISH_BLOCKED_BUILD_IDENTITY: el CLI y el recibo identifican compilaciones distintas."
 }
 
 $stableParent = Split-Path -Parent $StableDir
@@ -79,10 +124,10 @@ New-Item -ItemType Directory -Force -Path $stagingDir | Out-Null
 New-Item -ItemType Directory -Force -Path (Join-Path $stagingDir "adapters\roslyn") | Out-Null
 
 try {
-    Copy-Item -LiteralPath (Join-Path $BuildBinDir "migratool-cli-0.3.exe") -Destination (Join-Path $stagingDir "migratool-cli-0.3.exe") -Force
-    Copy-Item -LiteralPath (Join-Path $BuildBinDir "migratool-cli-0.3.exe") -Destination (Join-Path $stagingDir "migratool-cli.exe") -Force
-    Copy-Item -LiteralPath (Join-Path $BuildBinDir "Migratool-0.3.exe")     -Destination (Join-Path $stagingDir "Migratool-0.3.exe") -Force
-    Copy-Item -LiteralPath (Join-Path $BuildBinDir "Migratool-0.3.exe")     -Destination (Join-Path $stagingDir "Migratool.exe") -Force
+    foreach ($rel in $appFiles) {
+        Copy-Item -LiteralPath (Join-Path $BuildBinDir $rel) -Destination (Join-Path $stagingDir $rel) -Force
+    }
+    $receipt | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath (Join-Path $stagingDir "build-receipt.json") -Encoding UTF8
     Copy-Item -LiteralPath (Join-Path $BuildBinDir "sqlite3.dll")           -Destination (Join-Path $stagingDir "sqlite3.dll") -Force
 
     $optionalRuntimeDlls = @(
@@ -115,7 +160,7 @@ try {
     foreach ($kv in $expectedHashes.GetEnumerator()) {
         $stagedPath = Join-Path $stagingDir ($kv.Key.Replace('/', '\'))
         $actualHash = (Get-FileHash -LiteralPath $stagedPath -Algorithm SHA256).Hash.ToLowerInvariant()
-        if ($actualHash -ne $kv.Value) {
+        if ($actualHash -ne $kv.Value -or ($appHashes.ContainsKey($kv.Key) -and $actualHash -ne $appHashes[$kv.Key])) {
             throw "STAGING_HASH_MISMATCH: $($kv.Key) expected=$($kv.Value) actual=$actualHash"
         }
     }
@@ -124,6 +169,8 @@ try {
         schema             = "migratool.stable-release/2"
         version            = $Version
         git_commit_sha     = $headSha
+        build_id           = $receipt.build_id
+        source_sha256      = $receipt.source_sha256
         working_tree_clean = $workingTreeClean
         activation_mode    = "atomic_directory_swap_with_rollback"
         published_at       = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")

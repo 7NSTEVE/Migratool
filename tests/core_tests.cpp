@@ -112,7 +112,7 @@ int wmain(int argc,wchar_t** argv){
         check(after_change["reused_cases"].empty(),"un cambio en las raíces invalida todos los recibos omitidos");
         auto unchecked=status(p,false);check(unchecked["freshness"]["checked"]==false&&unchecked["freshness"]["basis"]=="indexed_at_last_sync_with_watcher_invalidations","consulta caché declara base de vigencia");
         // Production hardening regressions (v3.1.0: CI-001, P2-015, DEEP-001, DEEP-003)
-        check(build_identity().value("version", std::string{}) == "3.1.0", "build_identity version unificada == 3.1.0");
+        check(build_identity().value("version", std::string{}) == MIGRATOOL_EXPECTED_VERSION, "build_identity usa la versión de CMake");
         // Repeated libclang invocations in the same process must never crash on FreeLibrary/TLS (CI-001)
         write_text(dst/L"logic.cpp","namespace Native { int Add(int a,int b){return a+b+1;} }\n");
         auto inv2 = scan(p);

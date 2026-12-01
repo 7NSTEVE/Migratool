@@ -28,8 +28,11 @@ HWND owned_preview(DWORD pid){
     if(!process)throw std::runtime_error("No se pudo identificar el proceso de pruebas");
     std::wstring image(32768,L'\0');auto length=static_cast<DWORD>(image.size());
     const bool read=QueryFullProcessImageNameW(process,0,image.data(),&length)!=FALSE;CloseHandle(process);image.resize(length);
-    std::error_code error;
-    if(!read||!fs::equivalent(fs::path(image),executable_dir()/MIGRATOOL_GUI_NAME,error))throw std::runtime_error("El proceso no corresponde a la GUI de esta compilación");
+    std::error_code error, error_alias;
+    const bool matches_gui = read && (
+        fs::equivalent(fs::path(image),executable_dir()/MIGRATOOL_GUI_NAME,error) ||
+        fs::equivalent(fs::path(image),executable_dir()/L"Migratool-0.3.exe",error_alias));
+    if(!matches_gui)throw std::runtime_error("El proceso no corresponde a la GUI de esta compilación");
     Find match{pid};EnumWindows(find_window,reinterpret_cast<LPARAM>(&match));
     if(!match.window)throw std::runtime_error("No hay una ventana principal en el proceso indicado");
     return match.window;

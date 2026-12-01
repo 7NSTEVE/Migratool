@@ -213,6 +213,61 @@ Json buckets_to_json(const std::map<std::string, TurnBucket>& buckets, int64_t t
     return out;
 }
 
+struct ClaudeMsgMetric {
+    int64_t inp = 0, cc = 0, cr = 0, out = 0, think = 0;
+    int64_t tool_calls = 0;
+    bool is_edit = false;
+};
+
+bool ranges_overlap_50pct_tel(int64_t s1, int64_t e1, int64_t s2, int64_t e2) {
+    if ((s1 < 0 && e1 < 0) && (s2 < 0 && e2 < 0)) return true;
+    const int64_t a1 = (s1 < 0) ? 1 : std::max<int64_t>(1, s1);
+    const int64_t b1 = (e1 < 0) ? (s1 < 0 ? 1000000 : a1 + 800) : std::max<int64_t>(a1, e1);
+    const int64_t a2 = (s2 < 0) ? 1 : std::max<int64_t>(1, s2);
+    const int64_t b2 = (e2 < 0) ? (s2 < 0 ? 1000000 : a2 + 800) : std::max<int64_t>(a2, e2);
+    const int64_t ov = std::max<int64_t>(0, std::min(b1, b2) - std::max(a1, a2) + 1);
+    const int64_t len2 = std::max<int64_t>(1, b2 - a2 + 1);
+    return ov * 2 >= len2;
+}
+
+bool extract_codex_bounds_fast_tel(const fs::path& fp, std::string& out_first, std::string& out_last) {
+    out_first.clear();
+    out_last.clear();
+    std::ifstream in(native_path(fp), std::ios::binary);
+    if (!in) return false;
+    auto find_ts = [](const std::string& chunk, bool last_match) -> std::string {
+        static constexpr std::string_view kKey = "\"timestamp\":\"";
+        std::string found;
+        size_t pos = 0;
+        while ((pos = chunk.find(kKey, pos)) != std::string::npos) {
+            pos += kKey.size();
+            const size_t end = chunk.find('"', pos);
+            if (end != std::string::npos && end > pos && (end - pos) <= 40) {
+                found = chunk.substr(pos, end - pos);
+                if (!last_match) return found;
+            }
+        }
+        return found;
+    };
+    std::string head(8192, '\0');
+    in.read(head.data(), static_cast<std::streamsize>(head.size()));
+    head.resize(static_cast<size_t>(in.gcount()));
+    out_first = find_ts(head, false);
+    in.clear();
+    in.seekg(0, std::ios::end);
+    const std::streamoff sz = in.tellg();
+    if (sz > 0) {
+        const std::streamoff tail_sz = std::min<std::streamoff>(sz, 32768);
+        in.seekg(sz - tail_sz, std::ios::beg);
+        std::string tail(static_cast<size_t>(tail_sz), '\0');
+        in.read(tail.data(), tail_sz);
+        tail.resize(static_cast<size_t>(in.gcount()));
+        out_last = find_ts(tail, true);
+    }
+    if (out_last.empty()) out_last = out_first;
+    return !out_first.empty();
+}
+
 Json build_recommendations(const std::string& platform, const Json& summary) {
     Json recs = Json::array();
     auto add = [&](const std::string& id, const std::string& severity, const std::string& evidence, const std::string& action) {
@@ -224,7 +279,7 @@ Json build_recommendations(const std::string& platform, const Json& summary) {
     if (total_tc >= 50 && mig_mcp == 0) {
         add("REC-ADOPT-CORE-MCP", "P1",
             "0 llamadas MCP a Migratool en " + std::to_string(total_tc) + " llamadas a herramientas.",
-            "Conectar Migratool con --profile core (12 supertools, <3.5 KB / <900 tok por turno) para evitar sobrecarga de esquema.");
+            "Conectar Migratool con --profile core --compact-wire (12 supertools, <4 KB / <1000 tok por turno; auto-resuelve rootUri o rutas absolutas sin --project fijo).");
     }
 
     const auto& cat = summary.value("turn_categories", Json::object());
@@ -239,9 +294,15 @@ Json build_recommendations(const std::string& platform, const Json& summary) {
             wp_quota += cat["exec_poll_only"].value("quota_share_pct", 0.0);
             wp_turns += cat["exec_poll_only"].value("turns", int64_t{0});
         }
+        const std::string qconf = (summary.contains("quota_5h") && summary["quota_5h"].is_object())
+            ? summary["quota_5h"].value("attribution_confidence", "SINGLE_FILE_UNCHECKED_CONCURRENCY")
+            : "SINGLE_FILE_UNCHECKED_CONCURRENCY";
         if (wp_turns >= 20 || wp_quota >= 10.0) {
+            const std::string conf_note = (qconf == "CONFOUNDED_CONCURRENT_SESSIONS")
+                ? " (nota: cuota 5h compartida con sesión concurrente activa)"
+                : ((qconf == "ISOLATED_SESSION_OBSERVED") ? " (sesión aislada verificada)" : "");
             add("REC-ELIMINATE-POLL-WAIT", "P0",
-                std::to_string(wp_turns) + " turnos wait/poll consumieron " + std::to_string(round2(wp_quota)) + "% de la cuota real de 5h.",
+                std::to_string(wp_turns) + " turnos wait/poll asociados a " + std::to_string(round2(wp_quota)) + "% de cuota 5h" + conf_note + ".",
                 "Consolidar pasos secuenciales en run_verified(commands[]) con supervisor IOCP Win32 en vez de esperar/sondear en rondas LLM.");
         }
         const int64_t trunc_outs = summary.contains("codex_execution") && summary["codex_execution"].is_object()
@@ -256,11 +317,13 @@ Json build_recommendations(const std::string& platform, const Json& summary) {
     const int64_t compactions = summary.value("compactions", int64_t{0});
     const auto& rtax = summary.value("read_taxonomy", Json::object());
     const int64_t post_cp = rtax.value("post_compaction_amnesia_reread", rtax.value("post_compaction_reread", int64_t{0}));
+    const int64_t post_cp_new = rtax.value("post_compaction_new_range_read", int64_t{0});
     const int64_t chunked = rtax.value("chunked_continuation_read", int64_t{0});
     if (post_cp >= 20 || compactions >= 3) {
         add("REC-STOP-COMPACTION-AMNESIA", "P0",
-            std::to_string(compactions) + " compactación(es) y " + std::to_string(post_cp) + " relecturas por amnesia post-compactación.",
-            "Usar agent_wake(include_working_set:true) tras compactar y read_bundle(session_id, symbol, diff_if_changed:true) para no reinyectar archivos íntegros.");
+            std::to_string(compactions) + " compactación(es) y " + std::to_string(post_cp) +
+            " relecturas del mismo rango sin cambios post-compactación (excluidas " + std::to_string(post_cp_new) + " lecturas de rango nuevo).",
+            "Usar agent_wake(after_compaction:true, include_working_set:true) tras compactar y read_bundle(session_id, symbol) para rehidratar solo los símbolos necesarios.");
     }
     if (chunked >= 20) {
         add("REC-SURGICAL-SYMBOL-READS", "P1",
@@ -320,18 +383,27 @@ Json analyze_codex_file(const fs::path& file_path, Cancel* cancel) {
     std::map<std::string, int> dup_inst_headings;
     std::map<std::string, int64_t> read_exts, read_tax;
     std::unordered_map<std::string, int64_t> read_paths;
-    std::unordered_set<std::string> seen_before_cp, seen_since_edit_or_cp;
+    std::unordered_set<std::string> seen_before_cp, seen_since_edit_or_cp, codex_edited_since_read;
     bool had_cp = false;
+    bool explicit_cp_pending = false;
     int64_t total_reads = 0;
     int64_t tot_resp = 0, tot_in = 0, tot_cached = 0, tot_cw = 0, tot_out = 0, tot_reas = 0;
+    int64_t info_total_in = 0;
     int64_t first_turn_in = 0, max_turn_in = 0, prev_in = 0, compactions = 0;
     std::vector<int64_t> out_sizes;
     int64_t big_10k = 0, big_50k = 0, b64_imgs = 0, b64_bytes = 0;
+    int64_t prev_turn_output_bytes = 0, cur_turn_output_bytes = 0;
+    bool prev_turn_had_truncation = false, cur_turn_had_truncation = false;
+    bool saw_token_usage_record = false;
+    int64_t wait_pure_turns = 0, wait_after_big_turns = 0;
+    double wait_pure_quota_delta = 0.0, wait_after_big_quota_delta = 0.0;
+    int last_wait_kind = 0; // 0 = non-wait, 1 = pure still running, 2 = after large output (>10 KB)
     std::unordered_set<std::string> seen_rids;
     std::vector<std::string> pending_tools;
     bool pending_has_text = false;
     bool has_primary = false;
     double first_prim = 0.0, last_prim = 0.0, max_prim = 0.0, prev_prim = -1.0, tot_quota_delta = 0.0;
+    int64_t prev_resets_at = 0;
     int resets_seen = 0;
     std::string last_cat;
     std::string first_ts, last_ts;
@@ -351,6 +423,9 @@ Json analyze_codex_file(const fs::path& file_path, Cancel* cancel) {
         const bool in_since = seen_since_edit_or_cp.contains(fp);
         if (read_paths[fp] == 0) {
             ++read_tax["first_read_in_session"];
+        } else if (codex_edited_since_read.contains(fp)) {
+            ++read_tax["post_edit_reread"];
+            codex_edited_since_read.erase(fp);
         } else if (had_cp && seen_before_cp.contains(fp) && !in_since) {
             ++read_tax["post_compaction_reread"];
         } else if (in_since) {
@@ -377,7 +452,7 @@ Json analyze_codex_file(const fs::path& file_path, Cancel* cancel) {
     };
 
     auto extract_codex_reads_and_patches = [&](const std::string& raw_in) {
-        // 1. Track apply_patch file mutations so post-edit reads aren't misclassified
+        // 1. Track apply_patch file mutations so post-edit reads aren't misclassified (even across compactions)
         for (const char* marker : {"*** Update File: ", "*** Add File: "}) {
             const size_t mlen = std::strlen(marker);
             size_t pos = 0;
@@ -394,7 +469,11 @@ Json analyze_codex_file(const fs::path& file_path, Cancel* cancel) {
                 }
                 if (end > pos && (end - pos) < 260) {
                     const std::string fp = norm_path_tel(unescape_js_path(raw_in.substr(pos, end - pos)));
-                    if (!fp.empty()) seen_since_edit_or_cp.erase(fp);
+                    if (!fp.empty()) {
+                        seen_since_edit_or_cp.erase(fp);
+                        seen_before_cp.erase(fp);
+                        codex_edited_since_read.insert(fp);
+                    }
                 }
                 pos = end;
             }
@@ -454,7 +533,10 @@ Json analyze_codex_file(const fs::path& file_path, Cancel* cancel) {
 
     auto scan_codex_output_text = [&](const std::string& s) {
         if (s.find("Script running with cell ID") != std::string::npos) ++yield_cells;
-        if (s.find("Warning: truncated output") != std::string::npos) ++truncated_outputs;
+        if (s.find("Warning: truncated output") != std::string::npos) {
+            ++truncated_outputs;
+            cur_turn_had_truncation = true;
+        }
         if (s.find("data:image/") != std::string::npos) { ++b64_imgs; b64_bytes += static_cast<int64_t>(s.size()); }
         // Count rejected promises in Promise.allSettled outputs
         for (const char* rej_tok : {"\"status\":\"rejected\"", "\"status\": \"rejected\""}) {
@@ -486,6 +568,74 @@ Json analyze_codex_file(const fs::path& file_path, Cancel* cancel) {
         // Legacy/plain CLI output markers
         if (s.find("Exit code:") != std::string::npos && s.find("Exit code: 0") == std::string::npos) ++tool_errors;
         if (s.find("Process exited with code ") != std::string::npos && s.find("Process exited with code 0") == std::string::npos) ++tool_errors;
+    };
+
+    auto mark_explicit_compaction = [&]() {
+        if (!explicit_cp_pending) {
+            ++compactions;
+            had_cp = true;
+            explicit_cp_pending = true;
+            for (const auto& [rp, _] : read_paths) {
+                if (!codex_edited_since_read.contains(rp)) seen_before_cp.insert(rp);
+            }
+            seen_since_edit_or_cp.clear();
+        }
+    };
+
+    auto commit_codex_turn = [&](int64_t inp, int64_t cac, int64_t cw, int64_t out, int64_t reas) {
+        ++tot_resp;
+        tot_in += inp; tot_cached += cac; tot_cw += cw; tot_out += out; tot_reas += reas;
+        if (first_turn_in == 0 && inp > 0) first_turn_in = inp;
+        if (inp > max_turn_in) max_turn_in = inp;
+        if (explicit_cp_pending) {
+            explicit_cp_pending = false;
+        } else if (prev_in > 40000 && inp > 0 && static_cast<double>(inp) < static_cast<double>(prev_in) * 0.45) {
+            ++compactions;
+            had_cp = true;
+            for (const auto& [rp, _] : read_paths) {
+                if (!codex_edited_since_read.contains(rp)) seen_before_cp.insert(rp);
+            }
+            seen_since_edit_or_cp.clear();
+        }
+        if (inp > 0) prev_in = inp;
+
+        std::string cat;
+        if (pending_tools.empty()) {
+            cat = pending_has_text ? "text_only" : "empty_or_other";
+        } else if (std::all_of(pending_tools.begin(), pending_tools.end(), [](const auto& s) { return s == "wait" || s == "sleep"; })) {
+            cat = "wait_or_sleep_only";
+        } else if (std::any_of(pending_tools.begin(), pending_tools.end(), [](const auto& s) { return s == "exec_patch"; })) {
+            cat = "code_edit_patch";
+        } else if (std::all_of(pending_tools.begin(), pending_tools.end(), [](const auto& s) { return s == "exec_poll_only"; })) {
+            cat = "exec_poll_only";
+        } else if (std::any_of(pending_tools.begin(), pending_tools.end(), [](const auto& s) { return s == "exec_cmd"; })) {
+            cat = "exec_read_run_cmd";
+        } else {
+            cat = "other_tools";
+        }
+        if (cat == "wait_or_sleep_only" || cat == "exec_poll_only") {
+            if (cur_turn_output_bytes > 10000 || prev_turn_output_bytes > 10000 ||
+                cur_turn_had_truncation || prev_turn_had_truncation) {
+                ++wait_after_big_turns;
+                last_wait_kind = 2;
+            } else {
+                ++wait_pure_turns;
+                last_wait_kind = 1;
+            }
+        } else {
+            last_wait_kind = 0;
+        }
+        prev_turn_output_bytes = cur_turn_output_bytes;
+        cur_turn_output_bytes = 0;
+        prev_turn_had_truncation = cur_turn_had_truncation;
+        cur_turn_had_truncation = false;
+
+        auto& b = cat_buckets[cat];
+        ++b.turns; b.input_tokens += inp; b.cached_tokens += cac; b.cache_creation_tokens += cw;
+        b.output_tokens += out; b.reasoning_tokens += reas;
+        last_cat = cat;
+        pending_tools.clear();
+        pending_has_text = false;
     };
 
     std::string line;
@@ -626,83 +776,117 @@ Json analyze_codex_file(const fs::path& file_path, Cancel* cancel) {
                     }
                 }
                 out_sizes.push_back(sz);
+                cur_turn_output_bytes += sz;
                 if (sz > 10000) ++big_10k;
                 if (sz > 50000) ++big_50k;
-            } else if (pt == "compaction") {
-                ++compactions;
-                had_cp = true;
-                for (const auto& [rp, _] : read_paths) seen_before_cp.insert(rp);
-                seen_since_edit_or_cp.clear();
+            } else if (pt == "compaction" || pt == "context_compacted") {
+                mark_explicit_compaction();
             }
+        } else if (t == "compacted" || t == "compaction") {
+            mark_explicit_compaction();
         } else if (t == "token_usage_record" && p) {
+            saw_token_usage_record = true;
             const std::string rid = p->value("response_id", "line_" + std::to_string(lines));
             if (!seen_rids.insert(rid).second) continue;
             const auto& u = p->contains("usage") && (*p)["usage"].is_object() ? (*p)["usage"] : Json::object();
-            const int64_t inp = u.value("input_tokens", int64_t{0});
-            const int64_t cac = u.value("cached_input_tokens", int64_t{0});
-            const int64_t cw = u.value("cache_write_input_tokens", int64_t{0});
-            const int64_t out = u.value("output_tokens", int64_t{0});
-            const int64_t reas = u.value("reasoning_output_tokens", int64_t{0});
-            ++tot_resp;
-            tot_in += inp; tot_cached += cac; tot_cw += cw; tot_out += out; tot_reas += reas;
-            if (first_turn_in == 0 && inp > 0) first_turn_in = inp;
-            if (inp > max_turn_in) max_turn_in = inp;
-            if (prev_in > 100000 && inp > 0 && static_cast<double>(inp) < static_cast<double>(prev_in) * 0.45) {
-                ++compactions;
-                had_cp = true;
-                for (const auto& [rp, _] : read_paths) seen_before_cp.insert(rp);
-                seen_since_edit_or_cp.clear();
-            }
-            if (inp > 0) prev_in = inp;
-
-            std::string cat;
-            if (pending_tools.empty()) {
-                cat = pending_has_text ? "text_only" : "empty_or_other";
-            } else if (std::all_of(pending_tools.begin(), pending_tools.end(), [](const auto& s) { return s == "wait" || s == "sleep"; })) {
-                cat = "wait_or_sleep_only";
-            } else if (std::any_of(pending_tools.begin(), pending_tools.end(), [](const auto& s) { return s == "exec_patch"; })) {
-                cat = "code_edit_patch";
-            } else if (std::all_of(pending_tools.begin(), pending_tools.end(), [](const auto& s) { return s == "exec_poll_only"; })) {
-                cat = "exec_poll_only";
-            } else if (std::any_of(pending_tools.begin(), pending_tools.end(), [](const auto& s) { return s == "exec_cmd"; })) {
-                cat = "exec_read_run_cmd";
-            } else {
-                cat = "other_tools";
-            }
-            auto& b = cat_buckets[cat];
-            ++b.turns; b.input_tokens += inp; b.cached_tokens += cac; b.cache_creation_tokens += cw;
-            b.output_tokens += out; b.reasoning_tokens += reas;
-            last_cat = cat;
-            pending_tools.clear();
-            pending_has_text = false;
+            commit_codex_turn(
+                u.value("input_tokens", int64_t{0}),
+                u.value("cached_input_tokens", int64_t{0}),
+                u.value("cache_write_input_tokens", int64_t{0}),
+                u.value("output_tokens", int64_t{0}),
+                u.value("reasoning_output_tokens", int64_t{0}));
+        } else if (t == "event_msg" && (pt == "compaction" || pt == "context_compacted")) {
+            mark_explicit_compaction();
         } else if (t == "event_msg" && pt == "token_count" && p) {
+            if (p->contains("info") && (*p)["info"].is_object()) {
+                const auto& inf = (*p)["info"];
+                if (inf.contains("total_token_usage") && inf["total_token_usage"].is_object()) {
+                    const auto& tot_u = inf["total_token_usage"];
+                    const int64_t ti = tot_u.value("input_tokens", int64_t{0});
+                    if (!saw_token_usage_record && ti > info_total_in) {
+                        const auto& lu = (inf.contains("last_token_usage") && inf["last_token_usage"].is_object())
+                            ? inf["last_token_usage"] : Json::object();
+                        const int64_t inp = lu.value("input_tokens", ti - info_total_in);
+                        const int64_t cac = lu.value("cached_input_tokens", int64_t{0});
+                        const int64_t cw = lu.value("cache_write_input_tokens", int64_t{0});
+                        const int64_t out = lu.value("output_tokens", int64_t{0});
+                        const int64_t reas = lu.value("reasoning_output_tokens", int64_t{0});
+                        if (inp > 0 || out > 0) commit_codex_turn(inp, cac, cw, out, reas);
+                    }
+                    if (ti > info_total_in) info_total_in = ti;
+                }
+            }
             if (p->contains("rate_limits") && (*p)["rate_limits"].is_object()) {
                 const auto& rl = (*p)["rate_limits"];
                 if (rl.contains("primary") && rl["primary"].is_object() && rl["primary"].contains("used_percent") && rl["primary"]["used_percent"].is_number()) {
                     const double pp = rl["primary"]["used_percent"].get<double>();
+                    const int64_t rat = rl["primary"].contains("resets_at") && rl["primary"]["resets_at"].is_number_integer()
+                        ? rl["primary"]["resets_at"].get<int64_t>() : 0;
                     if (!has_primary) { first_prim = pp; max_prim = pp; has_primary = true; }
                     last_prim = pp;
                     if (pp > max_prim) max_prim = pp;
                     if (prev_prim >= 0.0) {
-                        if (pp + 20.0 < prev_prim) {
+                        const bool win_reset = (rat > 0 && prev_resets_at > 0 && (rat - prev_resets_at) > 600) ||
+                                               (pp + 1.0 < prev_prim);
+                        if (win_reset) {
                             ++resets_seen;
-                        } else if (pp >= prev_prim && !last_cat.empty()) {
+                        } else if (pp > prev_prim) {
                             const double delta = pp - prev_prim;
-                            cat_buckets[last_cat].quota_pct_delta += delta;
+                            if (!last_cat.empty()) cat_buckets[last_cat].quota_pct_delta += delta;
                             tot_quota_delta += delta;
+                            if (last_wait_kind == 1) wait_pure_quota_delta += delta;
+                            else if (last_wait_kind == 2) wait_after_big_quota_delta += delta;
                         }
                     }
                     prev_prim = pp;
-                    last_cat.clear();
+                    if (rat > 0) prev_resets_at = rat;
+                    // NOTE: Do NOT clear last_cat here! Codex emits delayed rate_limits updates a few ms after an initial delta=0 token_count.
                 }
             }
         }
     }
 
+    // Check concurrent Codex sessions in .codex/sessions tree when present so shared 5h rate-limit confounders are flagged
+    bool checked_siblings = false;
+    Json overlapping_codex = Json::array();
+    if (!first_ts.empty() && !last_ts.empty() && lower_st_tel(path_text(file_path)).find(".codex") != std::string::npos) {
+        fs::path sess_root;
+        fs::path cur_p = file_path.parent_path();
+        for (int up = 0; up < 5 && !cur_p.empty(); ++up) {
+            if (lower_st_tel(path_text(cur_p.filename())) == "sessions") { sess_root = cur_p; break; }
+            const fs::path par = cur_p.parent_path();
+            if (par == cur_p) break;
+            cur_p = par;
+        }
+        if (!sess_root.empty()) {
+            checked_siblings = true;
+            const fs::path self_canon = canonical_win32_path(file_path);
+            std::error_code it_ec;
+            for (fs::recursive_directory_iterator it(native_path(sess_root), fs::directory_options::skip_permission_denied, it_ec), end;
+                 it != end; it.increment(it_ec)) {
+                if (it_ec) { it_ec.clear(); continue; }
+                if (!it->is_regular_file(it_ec)) continue;
+                const fs::path sib = it->path();
+                if (lower_st_tel(sib.extension().string()) != ".jsonl") continue;
+                if (canonical_win32_path(sib) == self_canon) continue;
+                std::string sf, sl;
+                if (extract_codex_bounds_fast_tel(sib, sf, sl) && !(last_ts < sf || sl < first_ts)) {
+                    overlapping_codex.push_back(path_text(sib.filename()));
+                }
+            }
+        }
+    }
+    const std::string quota_conf = checked_siblings
+        ? (overlapping_codex.empty() ? "ISOLATED_SESSION_OBSERVED" : "CONFOUNDED_CONCURRENT_SESSIONS")
+        : "SINGLE_FILE_UNCHECKED_CONCURRENCY";
+
     int64_t total_tc = 0;
     for (const auto& [_, c] : tool_calls) total_tc += c;
     const int64_t edit_turns = cat_buckets.contains("code_edit_patch") ? cat_buckets["code_edit_patch"].turns : 0;
     const double non_edit_pct = pct_val(static_cast<double>(tot_resp - edit_turns), static_cast<double>(tot_resp));
+    const double tok_xcheck = (info_total_in > 0 && tot_in > 0)
+        ? round2(static_cast<double>(tot_in) / static_cast<double>(info_total_in))
+        : 1.0;
     const auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
 
     Json dup_h_json = Json::object();
@@ -737,7 +921,12 @@ Json analyze_codex_file(const fs::path& file_path, Cancel* cancel) {
             {"last_pct", last_prim},
             {"max_pct", max_prim},
             {"resets_seen", resets_seen},
-            {"cumulative_pct_delta", round2(tot_quota_delta)}
+            {"resets_observed", resets_seen},
+            {"cumulative_pct_delta", round2(tot_quota_delta)},
+            {"concurrent_sessions_detected", !overlapping_codex.empty()},
+            {"overlapping_sessions_count", overlapping_codex.size()},
+            {"overlapping_sessions", std::move(overlapping_codex)},
+            {"attribution_confidence", quota_conf}
         }},
         {"codex_execution", {
             {"exec_blocks", exec_blocks},
@@ -745,6 +934,10 @@ Json analyze_codex_file(const fs::path& file_path, Cancel* cancel) {
             {"promise_all_pct", pct_val(static_cast<double>(promise_all_blocks), static_cast<double>(exec_blocks))},
             {"wait_calls", wait_calls},
             {"wait_total_yield_ms", wait_yield_ms},
+            {"wait_pure_still_running_turns", wait_pure_turns},
+            {"wait_pure_quota_pct_delta", round2(wait_pure_quota_delta)},
+            {"wait_after_large_output_turns", wait_after_big_turns},
+            {"wait_after_large_output_quota_pct_delta", round2(wait_after_big_quota_delta)},
             {"sleep_calls", sleep_calls},
             {"sleep_total_ms", sleep_ms},
             {"write_stdin_total", write_stdin_total},
@@ -752,6 +945,7 @@ Json analyze_codex_file(const fs::path& file_path, Cancel* cancel) {
             {"yield_cells", yield_cells},
             {"truncated_outputs", truncated_outputs},
             {"rejected_promises", rejected_promises},
+            {"token_accounting_crosscheck_ratio", tok_xcheck},
             {"internal_js_tools", top_counter_json(js_tools, 12)}
         }},
         {"turn_categories", buckets_to_json(cat_buckets, tot_resp, tot_in, tot_out, tot_quota_delta)},
@@ -787,7 +981,7 @@ Json analyze_codex_file(const fs::path& file_path, Cancel* cancel) {
     return res;
 }
 
-Json analyze_claude_file(const fs::path& file_path, std::unordered_set<std::string>* out_msg_ids, Cancel* cancel) {
+Json analyze_claude_file(const fs::path& file_path, std::unordered_map<std::string, ClaudeMsgMetric>* out_msg_metrics, Cancel* cancel) {
     const auto t0 = std::chrono::steady_clock::now();
     std::error_code ec;
     const int64_t file_bytes = static_cast<int64_t>(fs::file_size(native_path(file_path), ec));
@@ -798,19 +992,22 @@ Json analyze_claude_file(const fs::path& file_path, std::unordered_set<std::stri
 
     struct MsgUsage {
         int64_t inp = 0, cc = 0, cr = 0, out = 0, think = 0;
+        bool has_explicit_id = false;
     };
     std::unordered_map<std::string, MsgUsage> msg_usage;
     std::unordered_map<std::string, std::vector<std::string>> msg_tools;
+    std::unordered_set<std::string> seen_tool_use_ids;
     std::map<std::string, int64_t> models, tool_calls, mcp_calls, cmd_counts, read_exts, read_tax;
     std::unordered_map<std::string, int64_t> read_paths;
-    std::unordered_set<std::string> seen_before_cp;
+    std::unordered_map<std::string, std::vector<std::pair<int64_t, int64_t>>> all_ranges_read, ranges_before_cp;
+    std::unordered_set<std::string> edited_since_read;
     std::unordered_map<std::string, std::set<std::pair<int64_t, int64_t>>> seen_since_edit;
     std::string last_read_path;
     bool had_cp = false;
 
     int64_t lines = 0, parse_errors = 0, compactions = 0, migratool_mcp = 0, migratool_cli = 0, tool_errors = 0;
     int64_t first_turn_ctx = 0, max_turn_ctx = 0, b64_imgs = 0, b64_bytes = 0, big_10k = 0, big_50k = 0;
-    int64_t skipped_blob_lines = 0;
+    int64_t skipped_blob_lines = 0, dup_tool_use_skipped = 0;
     std::vector<int64_t> out_sizes;
     Json derived_from = Json::array();
     Json first_shape = Json::object();
@@ -881,14 +1078,15 @@ Json analyze_claude_file(const fs::path& file_path, std::unordered_set<std::stri
         } else if (t == "system" && sub == "compact_boundary") {
             ++compactions;
             had_cp = true;
-            for (const auto& [rp, _] : read_paths) seen_before_cp.insert(rp);
+            for (const auto& [rp, rvec] : all_ranges_read) {
+                if (!edited_since_read.contains(rp)) ranges_before_cp[rp] = rvec;
+            }
             seen_since_edit.clear();
+            // Preserve edited_since_read across compact_boundary so post-edit reads are never mislabeled as amnesia!
         } else if (t == "assistant" && o.contains("message") && o["message"].is_object()) {
             const auto& msg = o["message"];
-            const std::string mid = msg.value("id", o.value("uuid", "line_" + std::to_string(lines)));
-            if (out_msg_ids && msg.contains("id") && msg["id"].is_string()) {
-                out_msg_ids->insert(msg["id"].get<std::string>());
-            }
+            const bool has_exp_id = msg.contains("id") && msg["id"].is_string() && !msg["id"].get<std::string>().empty();
+            const std::string mid = has_exp_id ? msg["id"].get<std::string>() : o.value("uuid", "line_" + std::to_string(lines));
             const std::string model = msg.value("model", o.value("requestedModel", ""));
             if (!model.empty()) ++models[model];
             if (msg.contains("usage") && msg["usage"].is_object()) {
@@ -903,7 +1101,7 @@ Json analyze_claude_file(const fs::path& file_path, std::unordered_set<std::stri
                 }
                 auto it = msg_usage.find(mid);
                 if (it == msg_usage.end() || out >= it->second.out) {
-                    msg_usage[mid] = MsgUsage{inp, cc, cr, out, th};
+                    msg_usage[mid] = MsgUsage{inp, cc, cr, out, th, has_exp_id};
                     const int64_t ctx = inp + cc + cr;
                     if (first_turn_ctx == 0 && ctx > 0) first_turn_ctx = ctx;
                     if (ctx > max_turn_ctx) max_turn_ctx = ctx;
@@ -912,6 +1110,11 @@ Json analyze_claude_file(const fs::path& file_path, std::unordered_set<std::stri
             if (msg.contains("content") && msg["content"].is_array()) {
                 for (const auto& blk : msg["content"]) {
                     if (!blk.is_object() || blk.value("type", "") != "tool_use") continue;
+                    const std::string tuid = blk.value("id", "");
+                    if (!tuid.empty() && !seen_tool_use_ids.insert(tuid).second) {
+                        ++dup_tool_use_skipped;
+                        continue;
+                    }
                     const std::string nm = blk.value("name", "unknown");
                     ++tool_calls[nm];
                     msg_tools[mid].push_back(nm);
@@ -926,6 +1129,8 @@ Json analyze_claude_file(const fs::path& file_path, std::unordered_set<std::stri
                         ++read_exts[ext];
                         const int64_t off = inp_obj.contains("offset") && inp_obj["offset"].is_number_integer() ? inp_obj["offset"].get<int64_t>() : -1;
                         const int64_t lim = inp_obj.contains("limit") && inp_obj["limit"].is_number_integer() ? inp_obj["limit"].get<int64_t>() : -1;
+                        const int64_t r_sl = (off >= 0) ? std::max<int64_t>(1, off) : -1;
+                        const int64_t r_el = (off >= 0) ? (r_sl + std::max<int64_t>(1, lim > 0 ? lim : 2000) - 1) : ((lim > 0) ? lim : -1);
                         if (is_image_ext_tel(ext)) {
                             ++read_tax["image_read"];
                         } else if (!fp.empty()) {
@@ -935,8 +1140,16 @@ Json analyze_claude_file(const fs::path& file_path, std::unordered_set<std::stri
                                 ++read_tax["first_read"];
                             } else if (in_since_edit && sit->second.contains({off, lim})) {
                                 ++read_tax["exact_dup_no_edit"];
-                            } else if (had_cp && seen_before_cp.contains(fp) && !in_since_edit) {
-                                ++read_tax["post_compaction_reread"];
+                            } else if (edited_since_read.contains(fp)) {
+                                ++read_tax["other_reread_or_post_edit"];
+                                edited_since_read.erase(fp);
+                            } else if (had_cp && ranges_before_cp.contains(fp) && !in_since_edit) {
+                                bool overlaps_prior = false;
+                                for (const auto& [ps, pe] : ranges_before_cp[fp]) {
+                                    if (ranges_overlap_50pct_tel(ps, pe, r_sl, r_el)) { overlaps_prior = true; break; }
+                                }
+                                if (overlaps_prior) ++read_tax["post_compaction_reread"];
+                                else ++read_tax["post_compaction_new_range_read"];
                             } else if (fp == last_read_path && off >= 0) {
                                 ++read_tax["chunked_continuation_read"];
                             } else {
@@ -944,11 +1157,17 @@ Json analyze_claude_file(const fs::path& file_path, std::unordered_set<std::stri
                             }
                             ++read_paths[fp];
                             seen_since_edit[fp].insert({off, lim});
+                            if (all_ranges_read[fp].size() < 256) all_ranges_read[fp].push_back({r_sl, r_el});
                             last_read_path = fp;
                         }
                     } else if (nm == "Edit" || nm == "Write" || nm == "MultiEdit") {
                         const std::string fp = norm_path_tel(inp_obj.value("file_path", ""));
-                        if (!fp.empty()) seen_since_edit.erase(fp);
+                        if (!fp.empty()) {
+                            seen_since_edit.erase(fp);
+                            ranges_before_cp.erase(fp);
+                            all_ranges_read.erase(fp);
+                            edited_since_read.insert(fp);
+                        }
                     }
                 }
             }
@@ -992,10 +1211,12 @@ Json analyze_claude_file(const fs::path& file_path, std::unordered_set<std::stri
         tot_in += u.inp; tot_cc += u.cc; tot_cr += u.cr; tot_out += u.out; tot_th += u.think;
         const auto tit = msg_tools.find(mid);
         std::string cat;
+        int64_t msg_tc = 0;
         if (tit == msg_tools.end() || tit->second.empty()) {
             cat = "text_only";
         } else {
             const auto& tl = tit->second;
+            msg_tc = static_cast<int64_t>(tl.size());
             if (std::any_of(tl.begin(), tl.end(), [](const auto& s) { return s == "Edit" || s == "Write" || s == "MultiEdit"; }))
                 cat = "edit_write";
             else if (std::all_of(tl.begin(), tl.end(), [](const auto& s) { return s == "Read" || s == "Grep" || s == "Glob"; }))
@@ -1007,6 +1228,9 @@ Json analyze_claude_file(const fs::path& file_path, std::unordered_set<std::stri
             else
                 cat = "mixed_tools";
         }
+        if (out_msg_metrics && u.has_explicit_id) {
+            (*out_msg_metrics)[mid] = ClaudeMsgMetric{u.inp, u.cc, u.cr, u.out, u.think, msg_tc, cat == "edit_write"};
+        }
         auto& b = cat_buckets[cat];
         ++b.turns; b.input_tokens += u.inp + u.cc + u.cr; b.cached_tokens += u.cr;
         b.cache_creation_tokens += u.cc; b.output_tokens += u.out; b.reasoning_tokens += u.think;
@@ -1015,7 +1239,7 @@ Json analyze_claude_file(const fs::path& file_path, std::unordered_set<std::stri
     int64_t total_tc = 0;
     for (const auto& [_, c] : tool_calls) total_tc += c;
     const int64_t tot_reads = tool_calls.contains("Read") ? tool_calls["Read"] : 0;
-    const int64_t reread_cnt = std::max<int64_t>(0, tot_reads - static_cast<int64_t>(read_paths.size()) - read_tax["image_read"]);
+    const int64_t reread_cnt = std::max<int64_t>(0, tot_reads - static_cast<int64_t>(read_paths.size()) - read_tax["image_read"] - read_tax["post_compaction_new_range_read"]);
     const int64_t tot_msgs = static_cast<int64_t>(msg_usage.size());
     const int64_t edit_turns = cat_buckets.contains("edit_write") ? cat_buckets["edit_write"].turns : 0;
     const double non_edit_pct = pct_val(static_cast<double>(tot_msgs - edit_turns), static_cast<double>(tot_msgs));
@@ -1028,6 +1252,7 @@ Json analyze_claude_file(const fs::path& file_path, std::unordered_set<std::stri
         {"size_bytes", file_bytes},
         {"lines", lines},
         {"skipped_blob_lines", skipped_blob_lines},
+        {"duplicate_tool_use_blocks_skipped", dup_tool_use_skipped},
         {"parse_errors", parse_errors},
         {"first_timestamp", first_ts},
         {"last_timestamp", last_ts},
@@ -1084,15 +1309,17 @@ Json analyze_antigravity_file(const fs::path& file_path, Cancel* cancel) {
     std::map<std::string, int64_t> models, tool_calls, mcp_calls, cmd_counts, read_exts, read_tax;
     std::map<std::string, TurnBucket> cat_buckets;
     std::unordered_map<std::string, int64_t> seen_all_paths;
-    std::unordered_set<std::string> seen_before_latest_cp, edited_since_read;
+    std::unordered_map<std::string, std::vector<std::pair<int64_t, int64_t>>> all_ranges_read, ranges_before_latest_cp, ranges_since_cp;
+    std::unordered_set<std::string> edited_since_read;
     std::unordered_map<std::string, std::set<std::tuple<int64_t, int64_t, int64_t>>> seen_since_edit_or_cp;
     std::string last_path;
     int64_t last_end = -1;
 
-    int64_t lines = 0, parse_errors = 0, planner_resps = 0, checkpoints = 0;
+    int64_t lines = 0, parse_errors = 0, planner_resps = 0, checkpoints = 0, verified_compactions = 0;
     int64_t tot_in = 0, tot_cr = 0, tot_out = 0, thinking_chars = 0;
     int64_t cp_in = 0, cp_cr = 0, cp_out = 0;
-    int64_t first_turn_ctx = 0, max_turn_ctx = 0;
+    int64_t first_turn_ctx = 0, max_turn_ctx = 0, prev_ctx = 0, ctx_before_pending_cp = 0;
+    bool pending_cp_verify = false;
     int64_t migratool_mcp = 0, migratool_cli = 0, cmd_nonzero = 0, big_10k = 0, big_50k = 0;
     std::vector<int64_t> out_sizes;
     std::string first_ts, last_ts;
@@ -1111,38 +1338,72 @@ Json analyze_antigravity_file(const fs::path& file_path, Cancel* cancel) {
             last_ts = ts;
         }
         const std::string t = o.value("type", "");
+        const auto read_ag_usage = [&](int64_t& out_in, int64_t& out_cr, int64_t& out_out) {
+            const Json* tu = (o.contains("metadata") && o["metadata"].is_object() &&
+                              o["metadata"].contains("token_usage") && o["metadata"]["token_usage"].is_object())
+                ? &o["metadata"]["token_usage"] : &o;
+            out_in = tu->value("input_tokens", o.value("input_tokens", int64_t{0}));
+            out_cr = tu->value("cache_read_tokens", o.value("cache_read_tokens", int64_t{0}));
+            out_out = tu->value("output_tokens", o.value("output_tokens", int64_t{0}));
+        };
         if (t == "CHECKPOINT") {
             ++checkpoints;
-            for (const auto& [fp, _] : seen_all_paths) seen_before_latest_cp.insert(fp);
+            for (const auto& [fp, rvec] : all_ranges_read) {
+                if (!edited_since_read.contains(fp)) ranges_before_latest_cp[fp] = rvec;
+            }
             seen_since_edit_or_cp.clear();
-            edited_since_read.clear();
-            cp_in += o.value("input_tokens", int64_t{0});
-            cp_cr += o.value("cache_read_tokens", int64_t{0});
-            cp_out += o.value("output_tokens", int64_t{0});
+            ranges_since_cp.clear();
+            // IMPORTANT: Do NOT clear edited_since_read at CHECKPOINT! Post-edit rereads after a checkpoint are justified verification, not amnesia.
+            if (prev_ctx > 0 && !pending_cp_verify) {
+                ctx_before_pending_cp = prev_ctx;
+                pending_cp_verify = true;
+            }
+            int64_t ci = 0, ccr = 0, co = 0;
+            read_ag_usage(ci, ccr, co);
+            cp_in += ci; cp_cr += ccr; cp_out += co;
         } else if (t == "PLANNER_RESPONSE") {
             ++planner_resps;
-            const std::string model = o.value("model", "");
+            std::string model = o.value("model", "");
+            if (model.empty() && o.contains("metadata") && o["metadata"].is_object()) {
+                model = o["metadata"].value("model", "");
+            }
             if (!model.empty()) ++models[model];
-            const int64_t inp = o.value("input_tokens", int64_t{0});
-            const int64_t cr = o.value("cache_read_tokens", int64_t{0});
-            const int64_t out = o.value("output_tokens", int64_t{0});
+            int64_t inp = 0, cr = 0, out = 0;
+            read_ag_usage(inp, cr, out);
             tot_in += inp; tot_cr += cr; tot_out += out;
             if (o.contains("thinking") && o["thinking"].is_string()) {
                 thinking_chars += static_cast<int64_t>(o["thinking"].get_ref<const std::string&>().size());
+            } else if (o.contains("planner_response") && o["planner_response"].is_object() &&
+                       o["planner_response"].contains("thinking") && o["planner_response"]["thinking"].is_string()) {
+                thinking_chars += static_cast<int64_t>(o["planner_response"]["thinking"].get_ref<const std::string&>().size());
             }
             const int64_t ctx = inp + cr;
             if (first_turn_ctx == 0 && ctx > 0) first_turn_ctx = ctx;
             if (ctx > max_turn_ctx) max_turn_ctx = ctx;
+            if (pending_cp_verify && ctx > 0) {
+                if (static_cast<double>(ctx) < static_cast<double>(ctx_before_pending_cp) * 0.85) {
+                    ++verified_compactions;
+                }
+                pending_cp_verify = false;
+            }
+            if (ctx > 0) prev_ctx = ctx;
 
             std::vector<std::string> names, non_meta;
-            if (o.contains("tool_calls") && o["tool_calls"].is_array()) {
-                for (const auto& tc : o["tool_calls"]) {
+            const Json* tc_arr = nullptr;
+            if (o.contains("tool_calls") && o["tool_calls"].is_array()) tc_arr = &o["tool_calls"];
+            else if (o.contains("planner_response") && o["planner_response"].is_object() &&
+                     o["planner_response"].contains("tool_calls") && o["planner_response"]["tool_calls"].is_array()) {
+                tc_arr = &o["planner_response"]["tool_calls"];
+            }
+            if (tc_arr) {
+                for (const auto& tc : *tc_arr) {
                     if (!tc.is_object()) continue;
                     const std::string nm = tc.value("name", "unknown");
                     names.push_back(nm);
                     if (!kMetaTools.contains(nm)) non_meta.push_back(nm);
                     ++tool_calls[nm];
-                    const Json a = tc.contains("args") && tc["args"].is_object() ? tc["args"] : Json::object();
+                    const Json a = (tc.contains("args") && tc["args"].is_object()) ? tc["args"]
+                        : ((tc.contains("arguments") && tc["arguments"].is_object()) ? tc["arguments"] : Json::object());
                     if (nm == "call_mcp_tool") {
                         const std::string srv = a.value("ServerName", "");
                         const std::string tn = a.value("ToolName", "");
@@ -1165,15 +1426,26 @@ Json analyze_antigravity_file(const fs::path& file_path, Cancel* cancel) {
                             const auto sig = std::make_tuple(sl, el, bo);
                             auto sit = seen_since_edit_or_cp.find(fp);
                             const bool in_since = (sit != seen_since_edit_or_cp.end());
+                            bool overlaps_since_cp = false;
+                            if (ranges_since_cp.contains(fp)) {
+                                for (const auto& [ss, se] : ranges_since_cp[fp]) {
+                                    if (ranges_overlap_50pct_tel(ss, se, sl, el)) { overlaps_since_cp = true; break; }
+                                }
+                            }
                             if (seen_all_paths[fp] == 0) {
                                 ++read_tax["first_read_in_session"];
                             } else if (in_since && sit->second.contains(sig)) {
                                 ++read_tax["exact_dup_no_edit_no_cp"];
-                            } else if (seen_before_latest_cp.contains(fp) && !in_since) {
-                                ++read_tax["post_compaction_amnesia_reread"];
                             } else if (edited_since_read.contains(fp)) {
                                 ++read_tax["post_edit_reread"];
                                 edited_since_read.erase(fp);
+                            } else if (ranges_before_latest_cp.contains(fp) && !overlaps_since_cp) {
+                                bool overlaps_prior = false;
+                                for (const auto& [ps, pe] : ranges_before_latest_cp[fp]) {
+                                    if (ranges_overlap_50pct_tel(ps, pe, sl, el)) { overlaps_prior = true; break; }
+                                }
+                                if (overlaps_prior) ++read_tax["post_compaction_amnesia_reread"];
+                                else ++read_tax["post_compaction_new_range_read"];
                             } else if (fp == last_path && (bo >= 0 || (sl >= 0 && last_end >= 0 && sl >= last_end - 20))) {
                                 ++read_tax["chunked_continuation_read"];
                             } else {
@@ -1181,6 +1453,10 @@ Json analyze_antigravity_file(const fs::path& file_path, Cancel* cancel) {
                             }
                             ++seen_all_paths[fp];
                             seen_since_edit_or_cp[fp].insert(sig);
+                            if (all_ranges_read[fp].size() < 256) all_ranges_read[fp].push_back({sl, el});
+                            if (!ranges_before_latest_cp.empty() && ranges_since_cp[fp].size() < 256) {
+                                ranges_since_cp[fp].push_back({sl, el});
+                            }
                             last_path = fp;
                             last_end = el;
                         }
@@ -1188,6 +1464,9 @@ Json analyze_antigravity_file(const fs::path& file_path, Cancel* cancel) {
                         const std::string fp = norm_path_tel(a.value("Path", a.value("TargetFile", "")));
                         if (!fp.empty()) {
                             seen_since_edit_or_cp.erase(fp);
+                            ranges_before_latest_cp.erase(fp);
+                            ranges_since_cp.erase(fp);
+                            all_ranges_read.erase(fp);
                             edited_since_read.insert(fp);
                         }
                     }
@@ -1227,6 +1506,7 @@ Json analyze_antigravity_file(const fs::path& file_path, Cancel* cancel) {
                               (tool_calls.contains("view_file") ? tool_calls["view_file"] : 0);
     const int64_t rereads = read_tax["post_compaction_amnesia_reread"] + read_tax["chunked_continuation_read"] +
                             read_tax["different_range_same_file"] + read_tax["post_edit_reread"] + read_tax["exact_dup_no_edit_no_cp"];
+    const int64_t true_redundant_rereads = read_tax["post_compaction_amnesia_reread"] + read_tax["exact_dup_no_edit_no_cp"];
     const int64_t edit_turns = cat_buckets.contains("edit_write") ? cat_buckets["edit_write"].turns : 0;
     const double non_edit_pct = pct_val(static_cast<double>(planner_resps - edit_turns), static_cast<double>(planner_resps));
     const auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
@@ -1255,6 +1535,7 @@ Json analyze_antigravity_file(const fs::path& file_path, Cancel* cancel) {
         {"first_turn_context_tokens", first_turn_ctx},
         {"max_turn_context_tokens", max_turn_ctx},
         {"compactions", checkpoints},
+        {"verified_compactions", verified_compactions},
         {"turn_categories", buckets_to_json(cat_buckets, planner_resps, tot_in, tot_out, 0.0)},
         {"non_edit_turn_pct", non_edit_pct},
         {"edit_turns", edit_turns},
@@ -1272,6 +1553,7 @@ Json analyze_antigravity_file(const fs::path& file_path, Cancel* cancel) {
         {"read_extensions", top_counter_json(read_exts, 12)},
         {"read_taxonomy", top_counter_json(read_tax, 10)},
         {"reread_pct", pct_val(static_cast<double>(rereads), static_cast<double>(tot_reads))},
+        {"true_redundant_reread_pct", pct_val(static_cast<double>(true_redundant_rereads), static_cast<double>(tot_reads))},
         {"duplicated_instruction_headings_count", 0},
         {"elapsed_ms", elapsed_ms}
     };
@@ -1444,11 +1726,13 @@ Json inspect_migratool_args_flags(const std::string& cmd, const std::vector<std:
     const bool cmd_exists = !cmd.empty() && fs::is_regular_file(native_path(fs::path(wide(cmd))), ec);
     std::string profile = "full_default";
     bool compact_wire = false;
+    bool auto_cwd = false;
     for (size_t i = 0; i < arg_list.size(); ++i) {
         const std::string& a = arg_list[i];
         if (a == "--profile" && i + 1 < arg_list.size()) profile = lower_st_tel(arg_list[i + 1]);
         else if (a.starts_with("--profile=")) profile = lower_st_tel(a.substr(10));
         else if (a == "--compact-wire") compact_wire = true;
+        else if (a == "--auto-cwd") auto_cwd = true;
     }
     return {
         {"command", cmd},
@@ -1456,7 +1740,8 @@ Json inspect_migratool_args_flags(const std::string& cmd, const std::vector<std:
         {"args", arg_list},
         {"profile", profile},
         {"uses_core_profile", profile == "core" || profile == "slim"},
-        {"uses_compact_wire", compact_wire}
+        {"uses_compact_wire", compact_wire},
+        {"uses_auto_cwd", auto_cwd}
     };
 }
 
@@ -1713,9 +1998,9 @@ Json audit_host_readiness(const std::optional<Project>& p, const Json& args) {
     }
 
     // Sanitized copy-paste configuration snippets (NEVER mutates host files automatically)
-    const Json core_args = Json::array({"mcp", "--profile", "core", "--compact-wire"});
+    const Json core_args = Json::array({"mcp", "--profile", "core", "--compact-wire", "--auto-cwd"});
     Json snippets = {
-        {"codex_toml", "[mcp_servers.migratool]\ncommand = \"" + rec_exe + "\"\nargs = [\"mcp\", \"--profile\", \"core\", \"--compact-wire\"]\n"},
+        {"codex_toml", "[mcp_servers.migratool]\ncommand = \"" + rec_exe + "\"\nargs = [\"mcp\", \"--profile\", \"core\", \"--compact-wire\", \"--auto-cwd\"]\n"},
         {"claude_mcp_json", {{"mcpServers", {{"migratool", {{"command", rec_exe}, {"args", core_args}}}}}}},
         {"antigravity_mcp_json", {{"mcpServers", {{"migratool", {{"command", rec_exe}, {"args", core_args}}}}}}}
     };
@@ -1740,7 +2025,7 @@ Json audit_host_readiness(const std::optional<Project>& p, const Json& args) {
     };
 }
 
-Json build_fleet_summary(const Json& sessions, int64_t wall_ms, int workers_used) {
+Json build_fleet_summary(const Json& sessions, int64_t wall_ms, int workers_used, const Json* dedup_claude_totals = nullptr) {
     struct PlatRoll {
         int64_t sessions = 0, size_bytes = 0, turns = 0, edit_turns = 0, tool_calls = 0,
                 in_tok = 0, cr_tok = 0, out_tok = 0, compactions = 0, tool_errors = 0,
@@ -1750,13 +2035,23 @@ Json build_fleet_summary(const Json& sessions, int64_t wall_ms, int workers_used
     };
     PlatRoll all;
     std::map<std::string, PlatRoll> by_plat;
+    std::vector<int64_t> dist_turns, dist_in_tok, dist_size;
     for (const auto& s : sessions) {
         if (!s.is_object()) continue;
         const std::string pl = s.value("platform", "unknown");
+        const int64_t s_turns = s.value("total_turns", int64_t{0});
+        const int64_t s_sz = s.value("size_bytes", int64_t{0});
+        int64_t s_in = 0;
+        if (s.contains("tokens") && s["tokens"].is_object()) {
+            s_in = s["tokens"].value("input_tokens", int64_t{0});
+        }
+        dist_turns.push_back(s_turns);
+        dist_in_tok.push_back(s_in);
+        dist_size.push_back(s_sz);
         auto accum = [&](PlatRoll& r) {
             ++r.sessions;
-            r.size_bytes += s.value("size_bytes", int64_t{0});
-            r.turns += s.value("total_turns", int64_t{0});
+            r.size_bytes += s_sz;
+            r.turns += s_turns;
             r.edit_turns += s.value("edit_turns", int64_t{0});
             r.tool_calls += s.value("total_tool_calls", int64_t{0});
             if (s.contains("tokens") && s["tokens"].is_object()) {
@@ -1817,7 +2112,39 @@ Json build_fleet_summary(const Json& sessions, int64_t wall_ms, int workers_used
     Json bp = Json::object();
     for (const auto& [k, v] : by_plat) bp[k] = to_j(v);
     Json out = to_j(all);
+    if (dedup_claude_totals != nullptr && dedup_claude_totals->is_object()) {
+        const auto& dc = *dedup_claude_totals;
+        const int64_t inf_turns = dc.value("fork_inflated_turns", int64_t{0});
+        const int64_t inf_edit  = dc.value("fork_inflated_edit_turns", int64_t{0});
+        const int64_t inf_tc    = dc.value("fork_inflated_tool_calls", int64_t{0});
+        const int64_t inf_in    = dc.value("fork_inflated_input_tokens", int64_t{0});
+        const int64_t inf_cr    = dc.value("fork_inflated_cache_read_tokens", int64_t{0});
+        const int64_t inf_out   = dc.value("fork_inflated_output_tokens", int64_t{0});
+        const int64_t dedup_turns = std::max<int64_t>(0, all.turns - inf_turns);
+        const int64_t dedup_edit  = std::max<int64_t>(0, all.edit_turns - inf_edit);
+        out["deduplicated_totals"] = {
+            {"total_turns", dedup_turns},
+            {"edit_turns", dedup_edit},
+            {"non_edit_turn_pct", pct_val(static_cast<double>(dedup_turns - dedup_edit), static_cast<double>(dedup_turns))},
+            {"total_tool_calls", std::max<int64_t>(0, all.tool_calls - inf_tc)},
+            {"input_tokens", std::max<int64_t>(0, all.in_tok - inf_in)},
+            {"cache_read_tokens", std::max<int64_t>(0, all.cr_tok - inf_cr)},
+            {"output_tokens", std::max<int64_t>(0, all.out_tok - inf_out)},
+            {"claude_fork_inflated_turns", inf_turns},
+            {"claude_fork_inflated_input_tokens", inf_in},
+            {"claude_fork_inflated_cache_read_tokens", inf_cr},
+            {"claude_fork_inflated_output_tokens", inf_out}
+        };
+        if (bp.contains("claude") && bp["claude"].is_object()) {
+            bp["claude"]["deduplicated_totals"] = dc;
+        }
+    }
     out["by_platform"] = std::move(bp);
+    out["session_distributions"] = {
+        {"turns", quantiles_json(dist_turns)},
+        {"input_tokens", quantiles_json(dist_in_tok)},
+        {"size_bytes", quantiles_json(dist_size)}
+    };
     out["wall_clock_ms"] = wall_ms;
     out["workers_used"] = workers_used;
     const double mb = static_cast<double>(all.size_bytes) / 1048576.0;
@@ -1890,10 +2217,10 @@ Json tool_session_audit(const std::optional<Project>& p, Database* db, const Jso
         auto rows = db->query(
             "SELECT session_key,file_path,file_name,platform,analyzed_at,size_bytes,total_turns,total_tool_calls,"
             "input_tokens,cache_read_tokens,output_tokens,reasoning_tokens,quota_pct_delta,compactions,"
-            "reread_pct,non_edit_turn_pct,migratool_calls FROM session_telemetry_runs ORDER BY analyzed_at DESC LIMIT ?",
+            "reread_pct,non_edit_turn_pct,migratool_calls,summary_json FROM session_telemetry_runs ORDER BY analyzed_at DESC LIMIT ?",
             {lim});
         int64_t sum_turns = 0, sum_tc = 0, sum_in = 0, sum_cr = 0, sum_out = 0, sum_comp = 0, sum_mig = 0;
-        for (const auto& r : rows) {
+        for (auto& r : rows) {
             sum_turns += r.value("total_turns", int64_t{0});
             sum_tc += r.value("total_tool_calls", int64_t{0});
             sum_in += r.value("input_tokens", int64_t{0});
@@ -1901,6 +2228,23 @@ Json tool_session_audit(const std::optional<Project>& p, Database* db, const Jso
             sum_out += r.value("output_tokens", int64_t{0});
             sum_comp += r.value("compactions", int64_t{0});
             sum_mig += r.value("migratool_calls", int64_t{0});
+            if (r.contains("summary_json") && r["summary_json"].is_string()) {
+                auto sj = Json::parse(r["summary_json"].get_ref<const std::string&>(), nullptr, false);
+                if (sj.is_object()) {
+                    if (sj.contains("quota_5h") && sj["quota_5h"].is_object()) {
+                        r["quota_confidence"] = sj["quota_5h"].value("attribution_confidence", "");
+                    }
+                    if (sj.contains("read_taxonomy") && sj["read_taxonomy"].is_object()) {
+                        const auto& rt = sj["read_taxonomy"];
+                        r["true_amnesia_rereads"] = rt.value("post_compaction_amnesia_reread", rt.value("post_compaction_reread", int64_t{0}));
+                        r["new_range_after_cp"] = rt.value("post_compaction_new_range_read", int64_t{0});
+                    }
+                    if (sj.contains("verified_compactions")) {
+                        r["verified_compactions"] = sj.value("verified_compactions", int64_t{0});
+                    }
+                }
+            }
+            r.erase("summary_json");
         }
         return {
             {"schema", "migratool.session_audit/1"},
@@ -1958,11 +2302,11 @@ Json tool_session_audit(const std::optional<Project>& p, Database* db, const Jso
     };
 
     auto parse_one_pure = [&](const fs::path& canon, const std::string& skey, const std::string& forced_fmt,
-                              std::unordered_set<std::string>* claude_ids) -> Json {
+                              std::unordered_map<std::string, ClaudeMsgMetric>* claude_msgs) -> Json {
         const std::string plat = forced_fmt.empty() ? detect_platform(canon) : lower_st_tel(forced_fmt);
         Json rep;
         if (plat == "codex") rep = analyze_codex_file(canon, cancel);
-        else if (plat == "claude") rep = analyze_claude_file(canon, claude_ids, cancel);
+        else if (plat == "claude") rep = analyze_claude_file(canon, claude_msgs, cancel);
         else if (plat == "antigravity") rep = analyze_antigravity_file(canon, cancel);
         else throw std::runtime_error("UNSUPPORTED_TRANSCRIPT_FORMAT: no se pudo identificar codex/claude/antigravity en " + path_text(canon));
         rep["session_key"] = skey;
@@ -1971,11 +2315,11 @@ Json tool_session_audit(const std::optional<Project>& p, Database* db, const Jso
     };
 
     auto analyze_one = [&](const fs::path& fp, const std::string& forced_fmt, bool force_recompute,
-                           std::unordered_set<std::string>* claude_ids) -> Json {
+                           std::unordered_map<std::string, ClaudeMsgMetric>* claude_msgs) -> Json {
         fs::path canon;
         int64_t fbytes = 0;
         const std::string skey = compute_file_key(fp, canon, fbytes);
-        if (db && !force_recompute && claude_ids == nullptr) {
+        if (db && !force_recompute && claude_msgs == nullptr) {
             auto cached = db->query("SELECT summary_json FROM session_telemetry_runs WHERE session_key=?", {skey});
             if (!cached.empty()) {
                 auto cj = Json::parse(cached[0]["summary_json"].get<std::string>(), nullptr, false);
@@ -1986,7 +2330,7 @@ Json tool_session_audit(const std::optional<Project>& p, Database* db, const Jso
                 }
             }
         }
-        Json rep = parse_one_pure(canon, skey, forced_fmt, claude_ids);
+        Json rep = parse_one_pure(canon, skey, forced_fmt, claude_msgs);
         persist_run(canon, skey, fbytes, rep);
         return rep;
     };
@@ -2004,7 +2348,7 @@ Json tool_session_audit(const std::optional<Project>& p, Database* db, const Jso
             int64_t fbytes = 0;
             bool cached = false;
             Json rep;
-            std::unordered_set<std::string> claude_ids;
+            std::unordered_map<std::string, ClaudeMsgMetric> claude_msgs;
             std::string err;
         };
         std::vector<JobItem> jobs(n);
@@ -2032,7 +2376,7 @@ Json tool_session_audit(const std::optional<Project>& p, Database* db, const Jso
         if (workers == 1) {
             for (size_t i = 0; i < n; ++i) {
                 if (jobs[i].cached) continue;
-                jobs[i].rep = parse_one_pure(jobs[i].canon, jobs[i].skey, forced_fmt, track_claude_forks ? &jobs[i].claude_ids : nullptr);
+                jobs[i].rep = parse_one_pure(jobs[i].canon, jobs[i].skey, forced_fmt, track_claude_forks ? &jobs[i].claude_msgs : nullptr);
             }
         } else {
             // Sort work order largest-first so big files start immediately (better load balance!)
@@ -2052,7 +2396,7 @@ Json tool_session_audit(const std::optional<Project>& p, Database* db, const Jso
                         const size_t idx = work_order[slot];
                         try {
                             jobs[idx].rep = parse_one_pure(jobs[idx].canon, jobs[idx].skey, forced_fmt,
-                                                           track_claude_forks ? &jobs[idx].claude_ids : nullptr);
+                                                           track_claude_forks ? &jobs[idx].claude_msgs : nullptr);
                         } catch (const std::exception& e) {
                             jobs[idx].err = e.what();
                         }
@@ -2065,12 +2409,64 @@ Json tool_session_audit(const std::optional<Project>& p, Database* db, const Jso
             }
         }
 
+        // Cross-session Codex timestamp interval overlap detection across batch jobs
+        std::vector<size_t> codex_idxs;
+        for (size_t i = 0; i < n; ++i) {
+            if (jobs[i].rep.is_object() && jobs[i].rep.value("platform", "") == "codex") codex_idxs.push_back(i);
+        }
+        std::vector<bool> dirty_persist(n, false);
+        for (size_t i = 0; i < n; ++i) dirty_persist[i] = !jobs[i].cached;
+        if (codex_idxs.size() >= 2) {
+            for (size_t a = 0; a < codex_idxs.size(); ++a) {
+                const size_t idx = codex_idxs[a];
+                auto& rep = jobs[idx].rep;
+                if (!rep.contains("quota_5h") || !rep["quota_5h"].is_object()) continue;
+                const std::string fa = rep.value("first_timestamp", "");
+                const std::string la = rep.value("last_timestamp", "");
+                std::set<std::string> ov_names;
+                if (rep["quota_5h"].contains("overlapping_sessions") && rep["quota_5h"]["overlapping_sessions"].is_array()) {
+                    for (const auto& el : rep["quota_5h"]["overlapping_sessions"]) {
+                        if (el.is_string()) ov_names.insert(el.get<std::string>());
+                    }
+                }
+                const size_t prev_ov_cnt = ov_names.size();
+                if (!fa.empty() && !la.empty()) {
+                    for (size_t b = 0; b < codex_idxs.size(); ++b) {
+                        if (a == b) continue;
+                        const size_t jdx = codex_idxs[b];
+                        if (jobs[idx].skey == jobs[jdx].skey) continue;
+                        const std::string fb = jobs[jdx].rep.value("first_timestamp", "");
+                        const std::string lb = jobs[jdx].rep.value("last_timestamp", "");
+                        if (!fb.empty() && !lb.empty() && !(la < fb || lb < fa)) {
+                            ov_names.insert(path_text(jobs[jdx].canon.filename()));
+                        }
+                    }
+                }
+                const std::string prev_conf = rep["quota_5h"].value("attribution_confidence", "");
+                if (!ov_names.empty()) {
+                    Json ov_arr = Json::array();
+                    for (const auto& nm : ov_names) ov_arr.push_back(nm);
+                    rep["quota_5h"]["concurrent_sessions_detected"] = true;
+                    rep["quota_5h"]["overlapping_sessions_count"] = ov_arr.size();
+                    rep["quota_5h"]["overlapping_sessions"] = std::move(ov_arr);
+                    rep["quota_5h"]["attribution_confidence"] = "CONFOUNDED_CONCURRENT_SESSIONS";
+                } else if (prev_conf == "SINGLE_FILE_UNCHECKED_CONCURRENCY" || prev_conf == "SINGLE_FILE_ONLY_UNVERIFIED") {
+                    rep["quota_5h"]["attribution_confidence"] = "ISOLATED_SESSION_OBSERVED";
+                }
+                if (rep["quota_5h"].value("attribution_confidence", "") != prev_conf ||
+                    ov_names.size() != prev_ov_cnt) {
+                    rep["recommendations"] = build_recommendations("codex", rep);
+                    dirty_persist[idx] = true;
+                }
+            }
+        }
+
         if (db) {
             const bool need_tx = (sqlite3_get_autocommit(db->native_handle()) != 0);
             if (need_tx) db->begin();
             try {
                 for (size_t i = 0; i < n; ++i) {
-                    if (!jobs[i].cached) persist_run(jobs[i].canon, jobs[i].skey, jobs[i].fbytes, jobs[i].rep);
+                    if (dirty_persist[i]) persist_run(jobs[i].canon, jobs[i].skey, jobs[i].fbytes, jobs[i].rep);
                 }
                 if (need_tx) db->commit();
             } catch (...) {
@@ -2080,29 +2476,88 @@ Json tool_session_audit(const std::optional<Project>& p, Database* db, const Jso
         }
 
         out_sessions = Json::array();
-        std::vector<std::unordered_set<std::string>> claude_id_sets;
+        std::vector<std::unordered_map<std::string, ClaudeMsgMetric>> claude_msg_maps;
         for (size_t i = 0; i < n; ++i) {
-            if (track_claude_forks && jobs[i].rep.value("platform", "") == "claude" && !jobs[i].claude_ids.empty()) {
-                claude_id_sets.push_back(std::move(jobs[i].claude_ids));
+            if (track_claude_forks && jobs[i].rep.value("platform", "") == "claude" && !jobs[i].claude_msgs.empty()) {
+                claude_msg_maps.push_back(std::move(jobs[i].claude_msgs));
             }
             out_sessions.push_back(std::move(jobs[i].rep));
         }
 
         out_fork_dedup = nullptr;
-        if (claude_id_sets.size() >= 2) {
-            std::unordered_set<std::string> union_ids;
+        if (claude_msg_maps.size() >= 2) {
+            std::unordered_map<std::string, ClaudeMsgMetric> union_msgs;
             size_t sum_ids = 0;
-            for (const auto& s : claude_id_sets) {
-                sum_ids += s.size();
-                union_ids.insert(s.begin(), s.end());
+            int64_t sum_inp = 0, sum_cc = 0, sum_cr = 0, sum_out = 0, sum_th = 0, sum_tc = 0, sum_edit = 0;
+            for (const auto& mp : claude_msg_maps) {
+                sum_ids += mp.size();
+                for (const auto& [mid, m] : mp) {
+                    sum_inp += m.inp;
+                    sum_cc += m.cc;
+                    sum_cr += m.cr;
+                    sum_out += m.out;
+                    sum_th += m.think;
+                    sum_tc += m.tool_calls;
+                    if (m.is_edit) ++sum_edit;
+                    auto it = union_msgs.find(mid);
+                    if (it == union_msgs.end()) {
+                        union_msgs.emplace(mid, m);
+                    } else {
+                        it->second.inp = std::max(it->second.inp, m.inp);
+                        it->second.cc = std::max(it->second.cc, m.cc);
+                        it->second.cr = std::max(it->second.cr, m.cr);
+                        it->second.out = std::max(it->second.out, m.out);
+                        it->second.think = std::max(it->second.think, m.think);
+                        it->second.tool_calls = std::max(it->second.tool_calls, m.tool_calls);
+                        it->second.is_edit = it->second.is_edit || m.is_edit;
+                    }
+                }
             }
-            const size_t duplicated_across_forks = (sum_ids > union_ids.size()) ? (sum_ids - union_ids.size()) : 0;
+            int64_t uniq_inp = 0, uniq_cc = 0, uniq_cr = 0, uniq_out = 0, uniq_th = 0, uniq_tc = 0, uniq_edit = 0;
+            for (const auto& [_, m] : union_msgs) {
+                uniq_inp += m.inp;
+                uniq_cc += m.cc;
+                uniq_cr += m.cr;
+                uniq_out += m.out;
+                uniq_th += m.think;
+                uniq_tc += m.tool_calls;
+                if (m.is_edit) ++uniq_edit;
+            }
+            const size_t duplicated_across_forks = (sum_ids > union_msgs.size()) ? (sum_ids - union_msgs.size()) : 0;
+            const int64_t sum_all_tok = sum_inp + sum_cc + sum_cr + sum_out;
+            const int64_t uniq_all_tok = uniq_inp + uniq_cc + uniq_cr + uniq_out;
+            const int64_t inf_all_tok = std::max<int64_t>(0, sum_all_tok - uniq_all_tok);
             out_fork_dedup = {
-                {"claude_files_compared", claude_id_sets.size()},
+                {"claude_files_compared", claude_msg_maps.size()},
                 {"sum_assistant_message_ids", sum_ids},
-                {"unique_assistant_message_ids", union_ids.size()},
+                {"unique_assistant_message_ids", union_msgs.size()},
                 {"fork_duplicated_message_ids", duplicated_across_forks},
-                {"fork_overlap_detected", duplicated_across_forks > 0}
+                {"fork_overlap_detected", duplicated_across_forks > 0},
+                {"fork_message_inflation_pct", pct_val(static_cast<double>(duplicated_across_forks), static_cast<double>(sum_ids))},
+                {"deduplicated_claude_totals", {
+                    {"unique_turns", static_cast<int64_t>(union_msgs.size())},
+                    {"sum_turns", static_cast<int64_t>(sum_ids)},
+                    {"fork_inflated_turns", static_cast<int64_t>(duplicated_across_forks)},
+                    {"unique_edit_turns", uniq_edit},
+                    {"sum_edit_turns", sum_edit},
+                    {"fork_inflated_edit_turns", std::max<int64_t>(0, sum_edit - uniq_edit)},
+                    {"unique_tool_calls", uniq_tc},
+                    {"sum_tool_calls", sum_tc},
+                    {"fork_inflated_tool_calls", std::max<int64_t>(0, sum_tc - uniq_tc)},
+                    {"unique_input_tokens", uniq_inp},
+                    {"sum_input_tokens", sum_inp},
+                    {"fork_inflated_input_tokens", std::max<int64_t>(0, sum_inp - uniq_inp)},
+                    {"unique_cache_creation_tokens", uniq_cc},
+                    {"sum_cache_creation_tokens", sum_cc},
+                    {"unique_cache_read_tokens", uniq_cr},
+                    {"sum_cache_read_tokens", sum_cr},
+                    {"fork_inflated_cache_read_tokens", std::max<int64_t>(0, sum_cr - uniq_cr)},
+                    {"unique_output_tokens", uniq_out},
+                    {"sum_output_tokens", sum_out},
+                    {"fork_inflated_output_tokens", std::max<int64_t>(0, sum_out - uniq_out)},
+                    {"unique_thinking_tokens", uniq_th},
+                    {"token_inflation_pct", pct_val(static_cast<double>(inf_all_tok), static_cast<double>(sum_all_tok))}
+                }}
             };
         }
         out_wall_ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t_wall).count();
@@ -2115,6 +2570,7 @@ Json tool_session_audit(const std::optional<Project>& p, Database* db, const Jso
         const int limit = std::clamp(args.value("limit", 20), 1, 100);
         const int limit_per_plat = std::clamp(args.value("limit_per_platform", 0), 0, 50);
         const std::string sort_by = lower_st_tel(args.value("sort", "size"));
+        const std::string sampling = lower_st_tel(args.value("sampling", "top"));
 
         struct FoundFile {
             std::string platform;
@@ -2126,6 +2582,13 @@ Json tool_session_audit(const std::optional<Project>& p, Database* db, const Jso
         std::vector<FoundFile> all_found;
         int64_t subagent_files = 0, subagent_bytes = 0;
         std::map<std::string, std::pair<int64_t, int64_t>> plat_corpus; // plat -> {files, bytes}
+        struct StrataCounts { int64_t small_lt_1mb = 0, medium_1_to_15mb = 0, large_ge_15mb = 0; };
+        std::map<std::string, StrataCounts> plat_strata;
+        auto stratum_of = [](int64_t sz) -> int {
+            if (sz >= 15LL * 1048576LL) return 0; // large_ge_15mb
+            if (sz >= 1048576LL) return 1;        // medium_1_to_15mb
+            return 2;                             // small_lt_1mb
+        };
 
         auto scan_root = [&](const fs::path& root, const std::string& plat_hint) {
             std::error_code ec;
@@ -2155,6 +2618,10 @@ Json tool_session_audit(const std::optional<Project>& p, Database* db, const Jso
                 }
                 plat_corpus[pl].first += 1;
                 plat_corpus[pl].second += sz;
+                const int st = stratum_of(sz);
+                if (st == 0) ++plat_strata[pl].large_ge_15mb;
+                else if (st == 1) ++plat_strata[pl].medium_1_to_15mb;
+                else ++plat_strata[pl].small_lt_1mb;
                 if (sz < min_bytes) continue;
                 WIN32_FILE_ATTRIBUTE_DATA fad{};
                 int64_t mtime = 0;
@@ -2186,7 +2653,48 @@ Json tool_session_audit(const std::optional<Project>& p, Database* db, const Jso
         });
 
         std::vector<FoundFile> selected;
-        if (limit_per_plat > 0) {
+        if (sampling == "stratified") {
+            std::map<std::string, std::array<std::vector<FoundFile>, 3>> buckets;
+            std::vector<std::string> plat_order;
+            for (const auto& f : all_found) {
+                if (!buckets.contains(f.platform)) plat_order.push_back(f.platform);
+                buckets[f.platform][static_cast<size_t>(stratum_of(f.bytes))].push_back(f);
+            }
+            if (limit_per_plat > 0) {
+                for (const auto& pl : plat_order) {
+                    auto& b = buckets[pl];
+                    std::array<size_t, 3> cur{0, 0, 0};
+                    int taken_pl = 0;
+                    while (taken_pl < limit_per_plat) {
+                        bool progressed = false;
+                        for (size_t st = 0; st < 3 && taken_pl < limit_per_plat; ++st) {
+                            if (cur[st] < b[st].size()) {
+                                selected.push_back(b[st][cur[st]++]);
+                                ++taken_pl;
+                                progressed = true;
+                            }
+                        }
+                        if (!progressed) break;
+                    }
+                }
+            } else {
+                std::map<std::string, std::array<size_t, 3>> cur;
+                while (static_cast<int>(selected.size()) < limit) {
+                    bool progressed = false;
+                    for (size_t st = 0; st < 3 && static_cast<int>(selected.size()) < limit; ++st) {
+                        for (const auto& pl : plat_order) {
+                            if (static_cast<int>(selected.size()) >= limit) break;
+                            auto& b = buckets[pl];
+                            if (cur[pl][st] < b[st].size()) {
+                                selected.push_back(b[st][cur[pl][st]++]);
+                                progressed = true;
+                            }
+                        }
+                    }
+                    if (!progressed) break;
+                }
+            }
+        } else if (limit_per_plat > 0) {
             std::map<std::string, int> taken;
             for (const auto& f : all_found) {
                 if (taken[f.platform] < limit_per_plat) {
@@ -2200,21 +2708,35 @@ Json tool_session_audit(const std::optional<Project>& p, Database* db, const Jso
 
         int64_t total_files_corpus = 0, total_bytes_corpus = 0;
         Json corpus_by_plat = Json::object();
+        Json strata_by_plat = Json::object();
+        StrataCounts total_strata;
         for (const auto& [pl, pr] : plat_corpus) {
             total_files_corpus += pr.first;
             total_bytes_corpus += pr.second;
             corpus_by_plat[pl] = {{"files", pr.first}, {"bytes", pr.second}, {"mb", round2(static_cast<double>(pr.second) / 1048576.0)}};
+            const auto& sc = plat_strata[pl];
+            total_strata.small_lt_1mb += sc.small_lt_1mb;
+            total_strata.medium_1_to_15mb += sc.medium_1_to_15mb;
+            total_strata.large_ge_15mb += sc.large_ge_15mb;
+            strata_by_plat[pl] = {
+                {"small_lt_1mb", sc.small_lt_1mb},
+                {"medium_1_to_15mb", sc.medium_1_to_15mb},
+                {"large_ge_15mb", sc.large_ge_15mb}
+            };
         }
 
         Json cands = Json::array();
         std::vector<fs::path> analyze_paths;
         for (const auto& f : selected) {
+            const int st = stratum_of(f.bytes);
+            const char* st_name = (st == 0) ? "large_ge_15mb" : ((st == 1) ? "medium_1_to_15mb" : "small_lt_1mb");
             cands.push_back({
                 {"platform", f.platform},
                 {"path", path_text(f.path)},
                 {"file_name", path_text(f.path.filename())},
                 {"size_bytes", f.bytes},
                 {"size_mb", round2(static_cast<double>(f.bytes) / 1048576.0)},
+                {"stratum", st_name},
                 {"is_subagent", f.is_subagent}
             });
             analyze_paths.push_back(f.path);
@@ -2224,6 +2746,7 @@ Json tool_session_audit(const std::optional<Project>& p, Database* db, const Jso
             {"schema", "migratool.session_audit.discover/1"},
             {"action", "discover"},
             {"ok", true},
+            {"sampling", sampling},
             {"corpus_inventory", {
                 {"total_files", total_files_corpus},
                 {"total_bytes", total_bytes_corpus},
@@ -2231,6 +2754,12 @@ Json tool_session_audit(const std::optional<Project>& p, Database* db, const Jso
                 {"subagent_files_seen", subagent_files},
                 {"subagent_mb_seen", round2(static_cast<double>(subagent_bytes) / 1048576.0)},
                 {"by_platform", std::move(corpus_by_plat)}
+            }},
+            {"strata_inventory", {
+                {"small_lt_1mb", total_strata.small_lt_1mb},
+                {"medium_1_to_15mb", total_strata.medium_1_to_15mb},
+                {"large_ge_15mb", total_strata.large_ge_15mb},
+                {"by_platform", std::move(strata_by_plat)}
             }},
             {"matching_min_bytes_count", all_found.size()},
             {"selected_count", cands.size()},
@@ -2244,7 +2773,9 @@ Json tool_session_audit(const std::optional<Project>& p, Database* db, const Jso
             analyze_batch_parallel(analyze_paths, args.value("format", ""), args.value("force", false),
                                    args.value("serial", false), args.value("threads", 0),
                                    sessions, fork_dedup, wall_ms, workers);
-            resp["fleet_summary"] = build_fleet_summary(sessions, wall_ms, workers);
+            const Json* dedup_ptr = (fork_dedup.is_object() && fork_dedup.contains("deduplicated_claude_totals"))
+                ? &fork_dedup["deduplicated_claude_totals"] : nullptr;
+            resp["fleet_summary"] = build_fleet_summary(sessions, wall_ms, workers, dedup_ptr);
             resp["claude_fork_deduplication"] = std::move(fork_dedup);
             if (!args.value("summary_only", false)) resp["sessions"] = std::move(sessions);
         }
@@ -2366,12 +2897,14 @@ Json tool_session_audit(const std::optional<Project>& p, Database* db, const Jso
         return single;
     }
 
+    const Json* dedup_ptr = (fork_dedup.is_object() && fork_dedup.contains("deduplicated_claude_totals"))
+        ? &fork_dedup["deduplicated_claude_totals"] : nullptr;
     Json resp = {
         {"schema", "migratool.session_audit/1"},
         {"action", "analyze"},
         {"ok", true},
         {"sessions_analyzed", sessions.size()},
-        {"fleet_summary", build_fleet_summary(sessions, wall_ms, workers)},
+        {"fleet_summary", build_fleet_summary(sessions, wall_ms, workers, dedup_ptr)},
         {"claude_fork_deduplication", std::move(fork_dedup)}
     };
     if (!args.value("summary_only", false)) resp["sessions"] = std::move(sessions);

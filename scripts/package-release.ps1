@@ -1,7 +1,7 @@
 ﻿param(
     [string]$RepoRoot  = (Split-Path -Parent $PSScriptRoot),
     [string]$OutDir    = (Join-Path (Split-Path -Parent $PSScriptRoot) "build\dist"),
-    [string]$Version   = "3.1.0",
+    [string]$Version   = "",
     [string]$CommitRef = "HEAD",
     [switch]$AllowDirty
 )
@@ -28,6 +28,16 @@ if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($commitSha)) {
     throw "PACKAGE_GIT_REF_INVALID: no se pudo resolver '$CommitRef' en $RepoRoot"
 }
 $commitSha = $commitSha.Trim()
+
+$cmake = (& $gitExe -C $RepoRoot show "${commitSha}:CMakeLists.txt") -join "`n"
+if ($LASTEXITCODE -ne 0 -or $cmake -notmatch '(?im)^\s*project\(Migratool\s+VERSION\s+(\d+\.\d+\.\d+)\b') {
+    throw "PACKAGE_VERSION_UNAVAILABLE: el commit '$commitSha' no declara una versión de Migratool en CMake."
+}
+$commitVersion = $Matches[1]
+if ($Version -and $Version -ne $commitVersion) {
+    throw "PACKAGE_BLOCKED_VERSION_MISMATCH: se solicitó '$Version' y el commit declara '$commitVersion'."
+}
+$Version = $commitVersion
 
 $treeSha = ((& $gitExe -C $RepoRoot rev-parse "$CommitRef^{tree}") | Select-Object -First 1)
 if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($treeSha)) {

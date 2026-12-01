@@ -28,7 +28,7 @@ struct Args {
         for(int i=begin;i<argc;++i) {
             auto name=utf8(argv[i]);if(!name.starts_with("--"))throw std::runtime_error("Se esperaba opción --: "+name);
             if(name=="--complete"||name=="--partial"||name=="--no-fresh"||name=="--full"||name=="--execute"||name=="--dry-run"||name=="--include-body"||name=="--async"||name=="--outline-only"||name=="--auto-sync"||name=="--queue-only"||
-               name=="--json-stdin"||name=="--available-only"||name=="--prune"||name=="--flat"||name=="--sync"||name=="--no-sync"||name=="--resume"||name=="--include-clang-tidy"||name=="--enforce-gates"||name=="--compact-wire"||name=="--force")values[name].push_back("true");
+               name=="--json-stdin"||name=="--available-only"||name=="--prune"||name=="--flat"||name=="--sync"||name=="--no-sync"||name=="--resume"||name=="--include-clang-tidy"||name=="--enforce-gates"||name=="--compact-wire"||name=="--auto-cwd"||name=="--force")values[name].push_back("true");
             else {if(i+1>=argc)throw std::runtime_error("Opción sin valor: "+name);values[name].push_back(utf8(argv[++i]));}
         }
     }
@@ -47,7 +47,13 @@ struct Args {
 // Prioridad: --project explícito > MIGRATOOL_PROJECT > migration.json ascendente.
 // No descubre otros archivos arbitrarios: evita seleccionar proyectos ambiguos.
 fs::path resolve_project(const Args& args) {
-    if(args.has("--project"))return fs::path(wide(args.required("--project")));
+    if(args.has("--project")){
+        const std::string raw=args.required("--project");
+        std::error_code ec;
+        fs::path direct(wide(raw));
+        if(raw.ends_with(".json")||fs::is_regular_file(native_path(direct),ec))return direct;
+        return resolve_project_selector_or_dir(raw,true,false);
+    }
     const DWORD length=GetEnvironmentVariableW(L"MIGRATOOL_PROJECT",nullptr,0);
     if(length){
         std::wstring value(length,L'\0');
@@ -63,6 +69,9 @@ fs::path resolve_project(const Args& args) {
         if(parent.empty()||parent==dir)break;
         dir=parent;
     }
+    try {
+        return resolve_project_selector_or_dir(path_text(fs::current_path()),false,false);
+    } catch (...) {}
     throw std::runtime_error("Falta --project. Configure MIGRATOOL_PROJECT o coloque migration.json en el directorio actual o un ancestro.");
 }
 Json agent_arguments(const Args& args) {
@@ -200,13 +209,13 @@ int wmain(int argc,wchar_t** argv) {
             result=tool_visual_audit(std::nullopt,nullptr,agent_arguments(args),nullptr);
         }
         else if(args.action=="mcp") {
-            args.allow({"--profile","--actor","--compact-wire"});
+            args.allow({"--profile","--actor","--compact-wire","--auto-cwd"});
             std::optional<Project> initial_p;
             if(args.has("--project") || GetEnvironmentVariableW(L"MIGRATOOL_PROJECT",nullptr,0)>0) {
                 initial_p=Project::load(resolve_project(args));
                 live=std::make_unique<LiveSession>(*initial_p,"MCP","mcp",args.one("--actor"));
             }
-            const auto exit=mcp_server(initial_p, args.one("--profile","full"), args.has("--compact-wire"));
+            const auto exit=mcp_server(initial_p, args.one("--profile","full"), args.has("--compact-wire"), args.has("--auto-cwd"));
             if(live)live->finish(exit);
             return exit;
         }

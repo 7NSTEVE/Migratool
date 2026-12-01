@@ -104,23 +104,82 @@ bool is_read_only_mcp_tool(const std::string& name, const Json& args) {
 } // namespace
 
 int mcp_server(const Project& initial_project) {
-    return mcp_server(std::optional<Project>(initial_project), "full", false);
+    return mcp_server(std::optional<Project>(initial_project), "full", false, false);
 }
 
-int mcp_server(const std::optional<Project>& initial_project, const std::string& profile, bool compact_wire) {
+namespace {
+
+std::string extract_mcp_init_root_uri(const Json& params) {
+    if (params.contains("workspaceFolders") && params["workspaceFolders"].is_array() && !params["workspaceFolders"].empty()) {
+        const auto& wf0 = params["workspaceFolders"][0];
+        if (wf0.is_object()) {
+            if (wf0.contains("uri") && wf0["uri"].is_string() && !wf0["uri"].get<std::string>().empty())
+                return wf0["uri"].get<std::string>();
+            if (wf0.contains("path") && wf0["path"].is_string() && !wf0["path"].get<std::string>().empty())
+                return wf0["path"].get<std::string>();
+        }
+    }
+    if (params.contains("rootUri") && params["rootUri"].is_string() && !params["rootUri"].get<std::string>().empty())
+        return params["rootUri"].get<std::string>();
+    if (params.contains("rootPath") && params["rootPath"].is_string() && !params["rootPath"].get<std::string>().empty())
+        return params["rootPath"].get<std::string>();
+    return {};
+}
+
+std::string extract_target_path_hint(const Json& arguments) {
+    if (!arguments.is_object()) return {};
+    for (const char* k : {"cwd", "workspace_dir", "worktree_path", "path", "file_path", "Path", "TargetFile", "module_or_path"}) {
+        if (arguments.contains(k) && arguments[k].is_string()) {
+            const std::string& s = arguments[k].get_ref<const std::string&>();
+            if (!s.empty() && fs::path(wide(s)).is_absolute()) return s;
+        }
+    }
+    for (const char* ak : {"items", "paths", "files", "edits"}) {
+        if (arguments.contains(ak) && arguments[ak].is_array() && !arguments[ak].empty()) {
+            const auto& first = arguments[ak][0];
+            if (first.is_string()) {
+                const std::string& s = first.get_ref<const std::string&>();
+                if (!s.empty() && fs::path(wide(s)).is_absolute()) return s;
+            } else if (first.is_object()) {
+                for (const char* pk : {"path", "file_path", "Path", "TargetFile", "file"}) {
+                    if (first.contains(pk) && first[pk].is_string()) {
+                        const std::string& s = first[pk].get_ref<const std::string&>();
+                        if (!s.empty() && fs::path(wide(s)).is_absolute()) return s;
+                    }
+                }
+            }
+        }
+    }
+    return {};
+}
+
+} // namespace
+
+int mcp_server(const std::optional<Project>& initial_project, const std::string& profile, bool compact_wire, bool auto_cwd) {
     if (!compact_wire) {
         wchar_t cw_buf[16]{};
         if (GetEnvironmentVariableW(L"MIGRATOOL_MCP_COMPACT_WIRE", cw_buf, 16) > 0 && wcscmp(cw_buf, L"1") == 0) {
             compact_wire = true;
         }
     }
-    // MCP stdio: negociación explícita + modo projectless opcional + pool concurrente de lecturas WAL (hasta 4 simultáneas).
+    if (!auto_cwd) {
+        wchar_t ac_buf[16]{};
+        if (GetEnvironmentVariableW(L"MIGRATOOL_MCP_AUTO_CWD", ac_buf, 16) > 0 && wcscmp(ac_buf, L"1") == 0) {
+            auto_cwd = true;
+        }
+    }
+    // MCP stdio: negociación explícita + modo projectless opcional + auto-binding seguro + pool concurrente WAL (hasta 4 simultáneas).
     const std::set<std::string> supported = {"2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25"};
     std::mutex output_mutex, state_mutex;
     std::condition_variable state_cv;
     bool initialized = false, ready = false;
     std::string client = "unknown", protocol = "2025-11-25", connection = unique_id();
     fs::path active_project_file = initial_project ? initial_project->file : fs::path{};
+    if (active_project_file.empty() && auto_cwd) {
+        try {
+            active_project_file = resolve_project_selector_or_dir(path_text(fs::current_path()), true, false);
+        } catch (...) {}
+    }
     std::unique_ptr<IndexWatcher> watcher;
 
     struct ActiveOp {
@@ -244,15 +303,24 @@ int mcp_server(const std::optional<Project>& initial_project, const std::string&
                 initialized = true;
                 protocol = version;
                 client = params.value("clientInfo", Json::object()).value("name", "unknown");
+                if (active_project_file.empty()) {
+                    const std::string root_hint = extract_mcp_init_root_uri(params);
+                    if (!root_hint.empty()) {
+                        try {
+                            active_project_file = resolve_project_selector_or_dir(root_hint, true, false);
+                        } catch (...) {}
+                    }
+                }
                 if (db) db->exec("UPDATE connections SET client=? WHERE id=?", {client, connection});
+                const std::string ver_str = build_identity().value("version", "3.3.0");
                 response(id, {
                     {"protocolVersion", version},
                     {"capabilities", {{"tools", {{"listChanged", false}}}}},
-                    {"serverInfo", {{"name", "migratool"}, {"version", build_identity()["version"]}}},
+                    {"serverInfo", {{"name", "migratool"}, {"version", ver_str}}},
                     {"instructions",
-                     "Migratool v3.1.0 — AI Agent Project OS, Multi-Agent Coordinator & Empirical Telemetry Engine. "
-                     "Flujo recomendado: agent_wake(include_working_set:true) -> repo_map / read_bundle(session_id, symbol, images) / search_pattern(patterns[]) -> batch_edit -> run_verified(commands[] / get_raw_evidence) -> code_audit -> session_audit(analyze/compare/audit_instructions). "
-                     "Perfiles MCP: --profile core (12 supertools, <3.5 KB / <900 tok), --profile agent-os, --profile full; --compact-wire omite structuredContent duplicado. "
+                     "Migratool v" + ver_str + " — AI Agent Project OS, Multi-Agent Coordinator & Causal Telemetry Engine. "
+                     "Flujo recomendado: agent_wake(include_working_set:true, after_compaction) -> repo_map / read_bundle(session_id, symbol, images) / search_pattern(patterns[]) -> batch_edit -> run_verified(commands[] / get_raw_evidence) -> code_audit -> session_audit(analyze/discover/compare). "
+                     "Perfiles MCP: --profile core (12 supertools, <4 KB), --profile agent-os, --profile full; --compact-wire omite structuredContent duplicado; project acepta ruta de carpeta, .json o nombre de workspace. "
                      "env_tools, session_audit y visual_audit funcionan con o sin proyecto activo. Lecturas concurrentes WAL habilitadas (hasta 4 en paralelo)."}
                 });
                 continue;
@@ -264,7 +332,7 @@ int mcp_server(const std::optional<Project>& initial_project, const std::string&
             if (method != "tools/call") { error(id, -32601, "Método no implementado: " + method); continue; }
 
             auto name = params.at("name").get<std::string>();
-            bool known = (name == "visual_audit");
+            bool known = false;
             for (const auto& tool : agent_tools("full")) if (tool["name"] == name) { known = true; break; }
             if (!known) { error(id, -32602, "Herramienta desconocida: " + name); continue; }
 
@@ -352,12 +420,30 @@ int mcp_server(const std::optional<Project>& initial_project, const std::string&
                             } else {
                                 fs::path selected = default_project_snapshot;
                                 if (arguments.contains("project")) {
-                                    if (!arguments["project"].is_string()) throw std::runtime_error("project debe ser ruta absoluta");
-                                    selected = fs::path(wide(arguments["project"].get<std::string>()));
-                                    if (!selected.is_absolute()) throw std::runtime_error("project debe ser ruta absoluta");
+                                    if (!arguments["project"].is_string() || arguments["project"].get<std::string>().empty()) {
+                                        throw std::runtime_error("project debe ser una ruta de carpeta, archivo .json o nombre de workspace registrado");
+                                    }
+                                    selected = resolve_project_selector_or_dir(arguments["project"].get<std::string>(), true, false);
+                                    if (default_project_snapshot.empty() && !selected.empty()) {
+                                        std::lock_guard lk(state_mutex);
+                                        if (active_project_file.empty()) active_project_file = selected;
+                                    }
                                 }
                                 if (selected.empty()) {
-                                    throw std::runtime_error("NO_ACTIVE_WORKSPACE: llame primero a activate_workspace o pase project absoluto.");
+                                    const std::string target_hint = extract_target_path_hint(arguments);
+                                    if (!target_hint.empty()) {
+                                        try {
+                                            selected = infer_project_from_target_path(target_hint, false);
+                                            if (!selected.empty()) {
+                                                std::lock_guard lk(state_mutex);
+                                                if (active_project_file.empty()) active_project_file = selected;
+                                            }
+                                        } catch (...) {}
+                                    }
+                                }
+                                if (selected.empty()) {
+                                    throw std::runtime_error(
+                                        "NO_ACTIVE_WORKSPACE: pase project:'<ruta_carpeta_o_json>' en esta llamada o ejecute activate_workspace({path:'<carpeta>'}).");
                                 }
                                 auto current = Project::load(selected);
                                 auto request_args = arguments;

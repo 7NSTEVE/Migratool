@@ -509,6 +509,7 @@ Json tool_search_pattern(const Project& p, Database& db, const Json& args, Cance
     const int ctx_after = std::clamp(args.value("context_after", ctx_default), 0, 20);
     const int max_per_file = std::clamp(args.value("max_matches_per_file", 20), 1, 200);
     const int max_total = std::clamp(args.value("limit", 100), 1, 1000);
+    const int max_cand_files = std::clamp(args.value("max_candidate_files", 100000), 100, 500000);
     const size_t max_file_bytes = std::clamp<size_t>(args.value("max_file_bytes", size_t(4 * 1024 * 1024)), 4096, 32 * 1024 * 1024);
     const std::string include_glob = args.value("include_glob", args.value("glob", ""));
     const std::string exclude_glob = args.value("exclude_glob", "");
@@ -573,6 +574,7 @@ Json tool_search_pattern(const Project& p, Database& db, const Json& args, Cance
     // Gather candidate files from fs_nodes (fast indexed list!) or fallback to files table / disk
     struct CandFile { std::string root_key; std::string rel; fs::path abs; };
     std::vector<CandFile> candidates;
+    bool candidates_capped = false;
 
     fs_schema(db);
     const bool has_fs = db.integer("SELECT EXISTS(SELECT 1 FROM fs_roots WHERE complete=1)") != 0;
@@ -582,22 +584,33 @@ Json tool_search_pattern(const Project& p, Database& db, const Json& args, Cance
         if (!path_prefix.empty()) fq["path_prefix"] = path_prefix;
         if (!include_glob.empty()) fq["glob"] = include_glob;
         if (args.contains("ext")) fq["ext"] = args["ext"];
-        // Page up to 25,000 indexed candidate files cleanly
+        const int max_pages = (max_cand_files + 999) / 1000 + 2;
         std::string cursor;
-        for (int page = 0; page < 25; ++page) {
+        for (int page = 0; page < max_pages; ++page) {
             if (!cursor.empty()) fq["cursor"] = cursor;
             auto res = fs_find_files(p, db, fq);
-            for (const auto& it : res["items"]) {
+            const auto& items = res["items"];
+            for (size_t ii = 0; ii < items.size(); ++ii) {
+                const auto& it = items[ii];
                 std::string rel = it["path"].get<std::string>();
                 if (!exclude_glob.empty() && fs_glob_match(exclude_glob, rel)) continue;
+                if (static_cast<int>(candidates.size()) >= max_cand_files) {
+                    candidates_capped = true;
+                    break;
+                }
                 candidates.push_back(CandFile{it["root"].get<std::string>(), rel, fs::path(wide(it["absolute_path"].get<std::string>()))});
             }
+            if (candidates_capped) break;
             if (!res.value("has_more", false) || res["next_cursor"].is_null()) break;
+            if (page + 1 >= max_pages) {
+                candidates_capped = true;
+                break;
+            }
             cursor = res["next_cursor"].get<std::string>();
         }
     } else {
         // Fallback: use `files` table if populated, else direct recursive walk on roots
-        auto frows = db.query("SELECT root, path, absolute_path FROM files WHERE deleted=0 LIMIT 25000");
+        auto frows = db.query("SELECT root, path, absolute_path FROM files WHERE deleted=0 ORDER BY root, path LIMIT ?", {max_cand_files + 1});
         if (!frows.empty()) {
             for (const auto& r : frows) {
                 std::string rk = r["root"].get<std::string>();
@@ -606,29 +619,52 @@ Json tool_search_pattern(const Project& p, Database& db, const Json& args, Cance
                 if (!path_prefix.empty() && !(rel == path_prefix || rel.starts_with(path_prefix + "/"))) continue;
                 if (!include_glob.empty() && !fs_glob_match(include_glob, rel)) continue;
                 if (!exclude_glob.empty() && fs_glob_match(exclude_glob, rel)) continue;
+                if (static_cast<int>(candidates.size()) >= max_cand_files) {
+                    candidates_capped = true;
+                    break;
+                }
                 candidates.push_back(CandFile{rk, rel, fs::path(wide(r["absolute_path"].get<std::string>()))});
             }
         } else {
+            std::vector<CandFile> raw_walk;
             for (const auto& r : p.config["roots"]) {
                 std::string rk = r["id"].get<std::string>();
                 if (!req_root.empty() && rk != req_root) continue;
                 fs::path rbase = p.resolve(r["path"]);
                 std::error_code ec;
                 for (fs::recursive_directory_iterator it(rbase, fs::directory_options::skip_permission_denied, ec), end; it != end; it.increment(ec)) {
-                    if (ec) continue;
+                    if (ec) { ec.clear(); continue; }
                     if (!it->is_regular_file(ec)) continue;
                     std::string rel = normalize_rel_ft(path_text(it->path().lexically_relative(rbase)));
                     if (rel.starts_with(".migratool/") || rel.starts_with(".git/")) continue;
                     if (!path_prefix.empty() && !(rel == path_prefix || rel.starts_with(path_prefix + "/"))) continue;
                     if (!include_glob.empty() && !fs_glob_match(include_glob, rel)) continue;
                     if (!exclude_glob.empty() && fs_glob_match(exclude_glob, rel)) continue;
-                    candidates.push_back(CandFile{rk, rel, it->path()});
-                    if (candidates.size() >= 25000) break;
+                    raw_walk.push_back(CandFile{rk, rel, it->path()});
+                    if (static_cast<int>(raw_walk.size()) > max_cand_files) {
+                        candidates_capped = true;
+                        break;
+                    }
                 }
+                if (candidates_capped) break;
             }
+            std::sort(raw_walk.begin(), raw_walk.end(), [](const CandFile& a, const CandFile& b) {
+                return a.root_key != b.root_key ? (a.root_key < b.root_key) : (a.rel < b.rel);
+            });
+            if (static_cast<int>(raw_walk.size()) > max_cand_files) {
+                raw_walk.resize(static_cast<size_t>(max_cand_files));
+                candidates_capped = true;
+            }
+            candidates = std::move(raw_walk);
         }
     }
 
+    struct FileHitRecord {
+        size_t cand_idx = 0;
+        int hit_count = 0;
+        std::string rel;
+        std::vector<Json> hits;
+    };
     struct PatternAccum {
         Json matches = Json::array();
         Json raw_matches = Json::array();
@@ -640,14 +676,16 @@ Json tool_search_pattern(const Project& p, Database& db, const Json& args, Cance
 
     std::atomic<size_t> next_idx{0};
     std::atomic<int> files_scanned{0};
-    std::mutex out_mu;
 
     const int n_threads = std::clamp<int>(static_cast<int>(std::thread::hardware_concurrency()), 2, 8);
+    std::vector<std::vector<std::vector<FileHitRecord>>> thread_hits(
+        static_cast<size_t>(n_threads), std::vector<std::vector<FileHitRecord>>(specs.size()));
     std::vector<std::thread> workers;
     workers.reserve(static_cast<size_t>(n_threads));
 
     for (int t = 0; t < n_threads; ++t) {
-        workers.emplace_back([&]() {
+        workers.emplace_back([&, t]() {
+            auto& local_by_pat = thread_hits[static_cast<size_t>(t)];
             for (;;) {
                 if (cancel && cancel->requested) break;
                 size_t idx = next_idx.fetch_add(1);
@@ -676,7 +714,7 @@ Json tool_search_pattern(const Project& p, Database& db, const Json& args, Cance
                     }
 
                     if (!lines_ready) { lines = split_text_lines(text); lines_ready = true; }
-                    Json file_hits = Json::array();
+                    std::vector<Json> file_hits;
                     int file_hit_count = 0;
                     for (size_t li = 0; li < lines.size(); ++li) {
                         bool hit = false;
@@ -718,28 +756,45 @@ Json tool_search_pattern(const Project& p, Database& db, const Json& args, Cance
                         if (files_only) break;
                     }
                     if (file_hit_count > 0) {
-                        std::lock_guard lk(out_mu);
-                        auto& acc = accums[pi];
-                        acc.files_hit += 1;
-                        acc.total_hits += file_hit_count;
-                        if (files_only || count_only) {
-                            if (static_cast<int>(acc.matched_files.size()) < max_total) {
-                                acc.matched_files.push_back(cand.rel);
-                            }
-                        } else {
-                            for (auto& h : file_hits) {
-                                if (preserve_raw) acc.raw_matches.push_back(h);
-                                if (static_cast<int>(acc.matches.size()) < max_total) {
-                                    acc.matches.push_back(std::move(h));
-                                }
-                            }
-                        }
+                        local_by_pat[pi].push_back(FileHitRecord{idx, file_hit_count, cand.rel, std::move(file_hits)});
                     }
                 }
             }
         });
     }
     for (auto& w : workers) if (w.joinable()) w.join();
+
+    // Deterministically merge and sort per-file hits by candidate index across all worker threads
+    for (size_t pi = 0; pi < specs.size(); ++pi) {
+        std::vector<FileHitRecord> merged;
+        size_t reserve_n = 0;
+        for (int t = 0; t < n_threads; ++t) reserve_n += thread_hits[static_cast<size_t>(t)][pi].size();
+        merged.reserve(reserve_n);
+        for (int t = 0; t < n_threads; ++t) {
+            auto& vec = thread_hits[static_cast<size_t>(t)][pi];
+            for (auto& rec : vec) merged.push_back(std::move(rec));
+        }
+        std::sort(merged.begin(), merged.end(), [](const FileHitRecord& a, const FileHitRecord& b) {
+            return a.cand_idx < b.cand_idx;
+        });
+        auto& acc = accums[pi];
+        for (auto& rec : merged) {
+            acc.files_hit += 1;
+            acc.total_hits += rec.hit_count;
+            if (files_only || count_only) {
+                if (static_cast<int>(acc.matched_files.size()) < max_total) {
+                    acc.matched_files.push_back(std::move(rec.rel));
+                }
+            } else {
+                for (auto& h : rec.hits) {
+                    if (preserve_raw) acc.raw_matches.push_back(h);
+                    if (static_cast<int>(acc.matches.size()) < max_total) {
+                        acc.matches.push_back(std::move(h));
+                    }
+                }
+            }
+        }
+    }
 
     std::string raw_ev_path;
     if (preserve_raw) {
@@ -768,6 +823,7 @@ Json tool_search_pattern(const Project& p, Database& db, const Json& args, Cance
             {"pattern", specs[0].pattern},
             {"is_regex", specs[0].is_regex},
             {"files_candidates", candidates.size()},
+            {"candidates_capped", candidates_capped},
             {"files_scanned", files_scanned.load()},
             {"files_matched", a0.files_hit},
             {"total_hits", a0.total_hits},
@@ -811,6 +867,7 @@ Json tool_search_pattern(const Project& p, Database& db, const Json& args, Cance
         {"single_pass_disk_reads", files_scanned.load()},
         {"native_searches_consolidated", specs.size()},
         {"files_candidates", candidates.size()},
+        {"candidates_capped", candidates_capped},
         {"files_scanned", files_scanned.load()},
         {"grand_total_hits", grand_hits},
         {"elapsed_ms", elapsed_ms},

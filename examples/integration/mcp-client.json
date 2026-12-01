@@ -1,8 +1,8 @@
 {
   "mcpServers": {
     "migratool": {
-      "command": "<PATH_TO_MIGRATOOL>/build/delivery/bin/migratool-cli-0.3.exe",
-      "args": ["mcp", "--profile", "core", "--compact-wire"]
+      "command": "<PATH_TO_MIGRATOOL>/build/delivery/bin/migratool-cli.exe",
+      "args": ["mcp", "--profile", "core", "--compact-wire", "--auto-cwd"]
     }
   }
 }

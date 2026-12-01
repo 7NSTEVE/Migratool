@@ -3648,8 +3648,8 @@ Json agent_tools(const std::string& profile){
         {"agent_wake","Arranque Agent OS: workstreams, working_set, Git y alertas."},
         {"delta_since","Delta entre turnos: linaje, checkpoints, knowledge y HEAD."},
         {"repo_map","Mapa PageRank del repo sobre símbolos y dependencias."},
-        {"read_bundle","Lote <=25 archivos/símbolos/imágenes con caché y diff."},
-        {"batch_edit","Edición multi-archivo 7 etapas con snapshot e idempotencia."},
+        {"read_bundle","Lote <=25 archivos/símbolos ({path,symbol,start_line}) o imágenes."},
+        {"batch_edit","Edición multi-archivo ({path,needle,replacement}|write_file)."},
         {"run_verified","Ejecutor/DAG IOCP, select_tests y get_raw_evidence."},
         {"impact_analysis","Grafo de impacto: AST, docs, tests, linaje y pitfalls."},
         {"workstream","Sesiones: start|checkpoint|pause|handoff|resume|close."},
@@ -3667,6 +3667,7 @@ Json agent_tools(const std::string& profile){
         {"project_health","Resumen ejecutivo y matriz PRODUCT_REQUIREMENTS_MASTER."},
         {"code_audit","Auditoría AST, seguridad, gate_check y verify_claim."},
         {"session_audit","Telemetría JSONL (Codex/Claude/AGY), A/B e instrucciones."},
+        {"visual_audit","Auditoría visual WIC: diff SHA-256/píxel y hoja de contacto."},
         {"activate_workspace","Activa directorio (workspace, archive o migration)."},
         {"list_workspaces","Lista o poda workspaces registrados (list|prune)."},
         {"query_workspace","Consulta solo lectura contra otro workspace."},
@@ -3729,7 +3730,7 @@ Json agent_tools(const std::string& profile){
         "run_verified", "impact_analysis", "workstream", "knowledge", "docs_hub",
         "path_history", "git_intel", "env_tools", "inspect_workspace_topology",
         "find_duplicates", "organize_plan", "organize_apply",
-        "project_resume", "project_health", "code_audit", "session_audit"
+        "project_resume", "project_health", "code_audit", "session_audit", "visual_audit"
     };
 
     const Json s_str = {{"type","string"}};
@@ -3740,12 +3741,12 @@ Json agent_tools(const std::string& profile){
 
     auto schema_for = [&](const std::string& name) -> Json {
         Json p = {{"project",s_str}};
-        if (name == "agent_wake") { p["actor"]=s_str; p["session_id"]=s_str; }
+        if (name == "agent_wake") { p["actor"]=s_str; p["session_id"]=s_str; p["after_compaction"]=s_bool; }
         else if (name == "delta_since") { p["since_iso"]=s_str; p["since_lineage_id"]=s_int; }
         else if (name == "repo_map") { p["focus_files"]=s_arr; p["token_budget"]=s_int; }
-        else if (name == "read_bundle") { p["items"]=s_arr; p["paths"]=s_arr; p["images"]=s_arr; p["session_id"]=s_str; }
+        else if (name == "read_bundle") { p["items"]=s_arr; p["paths"]=s_arr; p["images"]=s_arr; p["session_id"]=s_str; p["force_full"]=s_bool; p["after_compaction"]=s_bool; }
         else if (name == "batch_edit") { p["edits"]=s_arr; p["workstream_id"]=s_str; p["idempotency_key"]=s_str; }
-        else if (name == "run_verified") { p["action"]=s_str; p["command"]=s_arr; p["commands"]=s_arr; p["run_id"]=s_str; }
+        else if (name == "run_verified") { p["action"]=s_str; p["command"]=Json::object(); p["commands"]=s_arr; p["run_id"]=s_str; }
         else if (name == "impact_analysis") { p["path"]=s_str; p["symbol"]=s_str; }
         else if (name == "workstream") { p["action"]=s_str; p["workstream_id"]=s_str; p["title"]=s_str; }
         else if (name == "knowledge") { p["action"]=s_str; p["kind"]=s_str; p["title"]=s_str; p["query"]=s_str; }
@@ -3761,7 +3762,8 @@ Json agent_tools(const std::string& profile){
         else if (name == "discover_replicas") { p["action"]=s_str; p["candidate_paths"]=s_arr; }
         else if (name == "project_health") { p["action"]=s_str; p["req_id"]=s_str; p["query"]=s_str; }
         else if (name == "code_audit") { p["action"]=s_str; p["module_or_path"]=s_str; p["claim_text"]=s_str; }
-        else if (name == "session_audit") { p["action"]=s_str; p["path"]=s_str; p["paths"]=s_arr; }
+        else if (name == "session_audit") { p["action"]=s_str; p["path"]=s_str; p["paths"]=s_arr; p["sampling"]=s_str; }
+        else if (name == "visual_audit") { p["images"]=s_arr; p["baseline_dir"]=s_str; p["contact_sheet_out"]=s_str; }
         else if (name == "activate_workspace") { p["path"]=s_str; p["mode"]=s_str; p["sync"]=s_bool; }
         else if (name == "list_workspaces") { p["available_only"]=s_bool; p["action"]=s_str; }
         else if (name == "query_workspace") { p["workspace"]=s_str; p["tool"]=s_str; p["arguments"]=s_obj; }
