@@ -67,10 +67,10 @@ Migratool v3.3.0 is a local-first, zero-cloud, native Windows C++23 platform eng
   - Auto-trims the global registry (`sessions` and `activity`).
 - **On-Demand Tool**: `housekeep(action: "status" | "run" | "vacuum", dry_run, deep, compact_full, prune_missing_projects)`.
 
-### 5. Concurrent Projectless MCP Server (71 Tools / 3 Profiles + Compact Wire)
+### 5. Concurrent Projectless MCP Server (72 Tools / 3 Profiles + Compact Wire)
 - Supports MCP protocol versions `2024-11-05`, `2025-03-26`, `2025-06-18`, and `2025-11-25` over stdio.
-- **Projectless Startup**: `migratool-cli-0.3.exe mcp --profile core --compact-wire` launches cleanly without `--project`; `list_workspaces`, `activate_workspace`, `query_workspace`, `env_tools`, `session_audit`, and `visual_audit` work immediately with or without an active project.
-- **3 Schema Profiles (`BM1`)**: `--profile core` (`12` super-tools, `3,844 B` / `~961 tok/turn`, `-81.96%` vs `full`), `--profile agent-os` (`26` tools, `8,206 B`), and `--profile full` (`71` tools, `21,511 B`); `--compact-wire` removes duplicate `structuredContent` envelopes (`-47.65%` wire response bytes).
+- **Projectless Startup**: `migratool-cli.exe mcp --profile core --compact-wire --auto-cwd` (byte-identical compatibility alias `migratool-cli-0.3.exe` retained) launches cleanly without `--project`; `list_workspaces`, `activate_workspace`, `query_workspace`, `env_tools`, `session_audit`, and `visual_audit` work immediately with or without an active project.
+- **3 Schema Profiles (`BM1`)**: `--profile core` (`12` super-tools, `<= 4,000 B`), `--profile agent-os` (`27` tools, `<= 9,000 B`), and `--profile full` (`72` tools, `<= 22,000 B`); `--compact-wire` removes duplicate `structuredContent` envelopes (`-47.65%` wire response bytes). Use `session_id` together with `context_epoch` in `read_bundle` / `agent_wake` for compaction-safe cache scoping.
 - **Concurrent Read Pool**: Up to **4 simultaneous read-only queries** execute in parallel over SQLite WAL while write operations serialize safely.
 - **Token-Saving Output Modes**: `format: "columnar"`, `flat: true` on `explore_tree`, `preset: "minimal" | "agent"`, explicit `fields` projection, cursor pagination, and `token_budget` with progressive subtree trimming and exact `returned` counts.
 

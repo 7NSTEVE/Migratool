@@ -64,10 +64,13 @@ static void write_test_png(const fs::path& out_path, uint32_t w, uint32_t h,
 static fs::path find_cli_exe(const fs::path& repo_root) {
     wchar_t exe_buf[MAX_PATH]{};
     GetModuleFileNameW(nullptr, exe_buf, MAX_PATH);
-    fs::path sibling = fs::path(exe_buf).parent_path() / L"migratool-cli-0.3.exe";
+    const fs::path dir = fs::path(exe_buf).parent_path();
     std::error_code ec;
-    if (fs::is_regular_file(sibling, ec)) return sibling;
-    return repo_root / L"build" / L"delivery" / L"bin" / L"migratool-cli-0.3.exe";
+    for (const wchar_t* name : {L"migratool-cli.exe", L"migratool-cli-0.3.exe"}) {
+        fs::path sibling = dir / name;
+        if (fs::is_regular_file(sibling, ec)) return sibling;
+    }
+    return repo_root / L"build" / L"delivery" / L"bin" / L"migratool-cli.exe";
 }
 
 int main(int argc, char** argv) {
@@ -141,20 +144,49 @@ int main(int argc, char** argv) {
             check(rb_sym["items"][0]["content"].get<std::string>().find("compute_energy") != std::string::npos, "symbol content contains compute_energy");
             check(rb_sym["items"][0]["end_line"].get<int>() - rb_sym["items"][0]["start_line"].get<int>() < 20, "symbol extraction returns tight slice, not full 125-line file");
 
-            // 2b. Server-side session read cache deduplication + force_full + CHANGED_DIFF
-            auto rb1 = tool_read_bundle(p, db, {{"paths", Json::array({"math.cpp"})}, {"session_id", "sess-test-1"}});
+            // 2b. Context epochs, force_full and CHANGED_DIFF.
+            const auto unscoped = tool_read_bundle(p, db, {{"paths", {"math.cpp"}}, {"session_id", "sess-test-1"}});
+            const auto unscoped_again = tool_read_bundle(p, db, {{"paths", {"math.cpp"}}, {"session_id", "sess-test-1"}});
+            check(unscoped.at("items").at(0).at("status") == "OK" &&
+                  unscoped_again.at("items").at(0).at("status") == "OK",
+                  "session ids alone cannot skip content when the caller's context is unknown");
+            auto rb1 = tool_read_bundle(p, db, {{"paths", Json::array({"math.cpp"})}, {"session_id", "sess-test-1"}, {"context_epoch", "initial"}});
             check(rb1["items"][0]["status"] == "OK", "first session read returns OK");
 
-            auto rb2 = tool_read_bundle(p, db, {{"paths", Json::array({"math.cpp"})}, {"session_id", "sess-test-1"}});
+            auto rb2 = tool_read_bundle(p, db, {{"paths", Json::array({"math.cpp"})}, {"session_id", "sess-test-1"}, {"context_epoch", "initial"}});
             check(rb2["items"][0]["status"] == "UNCHANGED_IN_SESSION", "second identical session read auto-skipped via SQLite session_read_cache");
             check(rb2.value("files_skipped_by_session_cache", 0) == 1, "files_skipped_by_session_cache == 1");
             check(rb2["items"][0].value("bytes_saved", size_t{0}) > 1000, "bytes_saved > 1000");
 
-            auto rb_force = tool_read_bundle(p, db, {{"paths", Json::array({"math.cpp"})}, {"session_id", "sess-test-1"}, {"force_full", true}});
+            const auto first_new_epoch = tool_read_bundle(p, db, {
+                {"items", Json::array({{{"path", "math.cpp"}, {"known_sha256", rb1["items"][0]["sha256"]}}})},
+                {"session_id", "sess-test-1"}, {"context_epoch", "after-compact"}
+            });
+            check(first_new_epoch["items"][0]["content"] == rb1["items"][0]["content"],
+                  "first read after compaction returns the text even with the prior disk hash");
+            const auto isolated = tool_read_bundle(p, db, {
+                {"paths", {"math.cpp"}}, {"session_id", "another-session"}, {"context_epoch", "initial"}
+            });
+            check(isolated["items"][0]["status"] == "OK", "context epochs cannot share deliveries across sessions");
+            const auto numbered = tool_read_bundle(p, db, {
+                {"paths", {"math.cpp"}}, {"session_id", "sess-test-1"}, {"context_epoch", "initial"},
+                {"with_line_numbers", true}
+            });
+            check(numbered["items"][0]["status"] == "OK", "rendered line-number selector has its own delivery");
+
+            Json bounded_args = {{"paths", {"math.cpp"}}, {"session_id", "wire-budget"},
+                                 {"context_epoch", "initial"}, {"token_budget", 256}};
+            tool_read_bundle(p, db, bounded_args);
+            bounded_args.erase("token_budget");
+            const auto after_bounding = tool_read_bundle(p, db, bounded_args);
+            check(after_bounding["items"][0]["status"] == "OK",
+                  "an envelope exceeding the wire budget cannot create a cache hit");
+
+            auto rb_force = tool_read_bundle(p, db, {{"paths", Json::array({"math.cpp"})}, {"session_id", "sess-test-1"}, {"context_epoch", "initial"}, {"force_full", true}});
             check(rb_force["items"][0]["status"] == "OK", "force_full:true bypasses session dedup cleanly");
 
             // Verify agent_wake working_set before external edit -> UNCHANGED
-            auto wake1 = tool_agent_wake(p, db, {{"session_id", "sess-test-1"}});
+            auto wake1 = tool_agent_wake(p, db, {{"session_id", "sess-test-1"}, {"context_epoch", "initial"}});
             check(wake1["benchmark_metrics"]["BM1_schema_bytes_core"].get<size_t>() == core_b, "agent_wake reports live dynamic BM1 core bytes");
             check(wake1["benchmark_metrics"]["BM1_schema_bytes_full"].get<size_t>() == full_b, "agent_wake reports live dynamic BM1 full bytes");
             check(!wake1["working_set"].empty() && wake1["working_set"][0]["disk_state"] == "UNCHANGED", "agent_wake working_set reports UNCHANGED");
@@ -167,11 +199,11 @@ int main(int argc, char** argv) {
             write_text(temp_base / L"src" / L"math.cpp", mod);
 
             // agent_wake now detects MODIFIED_SINCE_LAST_READ
-            auto wake2 = tool_agent_wake(p, db, {{"session_id", "sess-test-1"}});
+            auto wake2 = tool_agent_wake(p, db, {{"session_id", "sess-test-1"}, {"context_epoch", "initial"}});
             check(wake2["working_set"][0]["disk_state"] == "MODIFIED_SINCE_LAST_READ", "agent_wake detects MODIFIED_SINCE_LAST_READ");
 
             // read_bundle with session_id returns compact CHANGED_DIFF instead of full 125-line file!
-            auto rb_diff = tool_read_bundle(p, db, {{"paths", Json::array({"math.cpp"})}, {"session_id", "sess-test-1"}});
+            auto rb_diff = tool_read_bundle(p, db, {{"paths", Json::array({"math.cpp"})}, {"session_id", "sess-test-1"}, {"context_epoch", "initial"}});
             check(rb_diff["items"][0]["status"] == "CHANGED_DIFF", "modified file returns compact CHANGED_DIFF");
             check(rb_diff.value("files_returned_as_diff", 0) == 1, "files_returned_as_diff == 1");
             const std::string diff_txt = rb_diff["items"][0]["diff"].get<std::string>();
@@ -276,6 +308,47 @@ int main(int argc, char** argv) {
         // =====================================================================
         // 5. UNIVERSAL SESSION FORENSIC ANALYZER (CODEX, CLAUDE FORKS, ANTIGRAVITY, A/B, INSTRUCTIONS)
         // =====================================================================
+        // A positive increment within one reset window, then a reset and a measured zero.
+        const fs::path meter_log = temp_base / L"logs" / L"meter.jsonl";
+        {
+            std::string contents;
+            auto sample = [&](int pct, int reset, const char* timestamp) {
+                contents += Json{{"type","event_msg"},{"timestamp",timestamp},{"payload",{
+                    {"type","token_count"},{"rate_limits",{{"limit_id","fixture"},
+                    {"primary",{{"used_percent",pct},{"window_minutes",300},{"resets_at",reset}}}}}
+                }}}.dump() + "\n";
+            };
+            sample(7, 100, "2026-11-30T13:00:00Z");
+            sample(9, 100, "2026-11-30T13:00:05Z");
+            sample(14, 200, "2026-11-30T13:00:10Z");
+            sample(14, 200, "2026-11-30T13:00:15Z");
+            write_text(meter_log, contents);
+            Database db(p);
+            const Json analyze_args = {{"action","analyze"},{"path",path_text(meter_log)},{"format","codex"}};
+            const auto before = tool_session_audit(std::optional<Project>(p), &db, analyze_args);
+            check(before["quota_observation"]["observed_pct_points"] == 2.0 &&
+                  before["quota_observation"]["unattributed_pct_points"] == 2.0 &&
+                  before["quota_observation"]["incomparable_intervals"] == 1,
+                  "quota counts the same window increment without assigning it to a response");
+            auto legacy_report = before;
+            legacy_report.erase("quota_observation");
+            db.exec("UPDATE session_telemetry_runs SET summary_json=? WHERE session_key=?",
+                    {legacy_report.dump(), before["session_key"].get<std::string>()});
+            const auto legacy_list = tool_session_audit(std::optional<Project>(p), &db, {{"action", "list"}});
+            check(legacy_list["items"][0]["quota_pct_delta"].is_null() &&
+                  legacy_list["items"][0]["quota_status"] == "unknown_legacy",
+                  "older catalogs remain readable and do not acquire a measured quota");
+            const auto stamp = fs::last_write_time(meter_log);
+            const auto pos = contents.find("\"used_percent\":9");
+            check(pos != std::string::npos, "fixture has an editable sample");
+            contents[pos + std::string("\"used_percent\":").size()] = '7';
+            write_text(meter_log, contents);
+            fs::last_write_time(meter_log, stamp);
+            const auto after = tool_session_audit(std::optional<Project>(p), &db, analyze_args);
+            check(after["quota_observation"]["observed_pct_points"] == 0.0 &&
+                  after["file_sha256"] != before["file_sha256"] && !after["cached_hit"].get<bool>(),
+                  "same size and timestamp edits invalidate the cache and preserve a measured zero");
+        }
         const fs::path codex_log = temp_base / L"logs" / L"codex_sample.jsonl";
         {
             std::ostringstream s;
@@ -360,6 +433,23 @@ int main(int argc, char** argv) {
                 {"candidate_paths", Json::array({path_text(agy_opt)})}
             });
             check(cmp["primary_reduction_pct"].get<double>() > 50.0, "A/B compare measured >50% reduction");
+            check(cmp["comparison_basis"]["metric"] == "recorded_tokens", "comparison declares its measured unit");
+            check(cmp["metrics"]["quota_5h_pct_delta"]["baseline"].is_null(),
+                  "an unsupported meter is unavailable rather than zero");
+            const auto cross_host = tool_session_audit(std::optional<Project>(p), &db, {
+                {"action", "compare"}, {"baseline_paths", {path_text(codex_log)}},
+                {"candidate_paths", {path_text(agy_opt)}}
+            });
+            check(cross_host["primary_reduction_pct"].is_null(), "different providers are not a comparable stratum");
+            const auto no_usage = temp_base / L"logs" / L"agy_no_usage.jsonl";
+            write_text(no_usage, Json{{"type", "PLANNER_RESPONSE"}, {"tool_calls", Json::array()}}.dump() + "\n");
+            const auto incomplete = tool_session_audit(std::optional<Project>(p), &db, {
+                {"action", "compare"}, {"baseline_paths", {path_text(agy_base)}},
+                {"candidate_paths", {path_text(no_usage)}}
+            });
+            check(incomplete["primary_reduction_pct"].is_null() &&
+                  incomplete["metrics"]["recorded_tokens"]["candidate"].is_null(),
+                  "missing token records cannot become a zero-cost candidate");
             check(cmp["engineering_verdict"] == "EXTRAORDINARY_GT_50PCT_VERIFY_PARITY", "A/B verdict tier matches ChatGPT §7 scale");
 
             auto cmp_reg = tool_session_audit(std::optional<Project>(p), &db, {
@@ -634,7 +724,7 @@ int main(int argc, char** argv) {
                 "    return val + x;\n"
                 "}\n");
             auto ms = tool_read_bundle(p, db, {
-                {"session_id", "s-multi"},
+                {"session_id", "s-multi"}, {"context_epoch", "initial"},
                 {"items", Json::array({{{"path", "widget.cpp"}, {"symbols", Json::array({"Widget::Widget", "Widget::compute", "Widget::missing"})}, {"context_lines", 0}}})}
             });
             check(ms["items"][0]["status"] == "MULTI_SYMBOL_OK", "read_bundle items[].symbols extracts multiple symbols in 1 read");
@@ -644,7 +734,7 @@ int main(int argc, char** argv) {
             check(ms["items"][0]["symbol_slices"][2]["status"] == "SYMBOL_NOT_FOUND", "missing symbol safely reported in multi-symbol slice");
 
             auto ms2 = tool_read_bundle(p, db, {
-                {"session_id", "s-multi"},
+                {"session_id", "s-multi"}, {"context_epoch", "initial"},
                 {"items", Json::array({{{"path", "widget.cpp"}, {"symbols", Json::array({"Widget::Widget", "Widget::compute", "Widget::missing"})}, {"context_lines", 0}}})}
             });
             check(ms2["items"][0]["status"] == "UNCHANGED_IN_SESSION", "multi-symbol read deduplicated by session cache on 2nd call");
@@ -652,7 +742,7 @@ int main(int argc, char** argv) {
             // LRU cap pruning check: force cap=10 and write 14 distinct slice keys
             for (int i = 1; i <= 14; ++i) {
                 tool_read_bundle(p, db, {
-                    {"session_id", "s-lru-" + std::to_string(i)},
+                    {"session_id", "s-lru-" + std::to_string(i)}, {"context_epoch", "initial"},
                     {"session_cache_max_rows", 10},
                     {"items", Json::array({{{"path", "widget.cpp"}, {"start_line", 1}, {"end_line", 3}}})}
                 });
@@ -728,6 +818,7 @@ int main(int argc, char** argv) {
 
             auto rb_v33_1 = tool_read_bundle(p, db, {
                 {"session_id", "sess-v33"},
+                {"context_epoch", "ep1"},
                 {"Path", math_uri},
                 {"StartLine", 40},
                 {"EndLine", 50}
@@ -736,6 +827,7 @@ int main(int argc, char** argv) {
 
             auto rb_v33_2 = tool_read_bundle(p, db, {
                 {"session_id", "sess-v33"},
+                {"context_epoch", "ep1"},
                 {"items", Json::array({{{"file_path", "math.cpp"}, {"offset", 40}, {"limit", 11}}})}
             });
             check(rb_v33_2["items"][0]["status"] == "UNCHANGED_IN_SESSION",
@@ -744,13 +836,14 @@ int main(int argc, char** argv) {
                   rb_v33_2["items"][0]["structural_anchor"]["signature_preview"].get<std::string>().find("helper_alpha") != std::string::npos,
                   "UNCHANGED_IN_SESSION includes structural_anchor signature for zero-amnesia orientation");
 
-            auto wake_cp = tool_agent_wake(p, db, {{"session_id", "sess-v33"}, {"after_compaction", true}});
+            auto wake_cp = tool_agent_wake(p, db, {{"session_id", "sess-v33"}, {"context_epoch", "ep1"}, {"after_compaction", true}});
             check(wake_cp.value("compaction_rehydration_armed", false) &&
                   wake_cp.value("compaction_marked_evicted", int64_t{0}) >= 1,
                   "agent_wake(after_compaction:true) marks prior session reads evicted from active LLM context");
 
             auto rb_v33_rehyd = tool_read_bundle(p, db, {
                 {"session_id", "sess-v33"},
+                {"context_epoch", "ep1"},
                 {"Path", "math.cpp"},
                 {"StartLine", 40},
                 {"EndLine", 50}
@@ -762,10 +855,12 @@ int main(int argc, char** argv) {
             // Push cumulative session bytes past a small retention window (200 B) and verify REHYDRATED_CONTEXT_WINDOW
             (void)tool_read_bundle(p, db, {
                 {"session_id", "sess-v33"},
+                {"context_epoch", "ep1"},
                 {"paths", Json::array({"math.cpp"})}
             });
             auto rb_v33_win = tool_read_bundle(p, db, {
                 {"session_id", "sess-v33"},
+                {"context_epoch", "ep1"},
                 {"context_window_retention_bytes", 200},
                 {"Path", "math.cpp"},
                 {"StartLine", 40},
@@ -1048,6 +1143,25 @@ int main(int argc, char** argv) {
                 if (WaitForSingleObject(pi.hProcess, 10000) != WAIT_OBJECT_0) TerminateProcess(pi.hProcess, 99);
                 CloseHandle(pi.hProcess);
                 CloseHandle(r_out);
+
+                // Verify CLI --version identity & identical canonical vs -0.3 compatibility aliases
+                auto ver_proc = run_process({path_text(cli), "--version"}, temp_base, "", temp_base / L"logs" / L"cli_ver", 10000);
+                check(ver_proc.value("exit_code", -1) == 0, "migratool-cli --version exits cleanly");
+                const auto ver_json = Json::parse(read_text(temp_base / L"logs" / L"cli_ver" / L"stdout.bin", 65536), nullptr, false);
+                check(ver_json.is_object() && ver_json.value("version", "") == "3.3.0" &&
+                      ver_json.contains("build") && ver_json["build"].value("version", "") == "3.3.0",
+                      "migratool-cli --version reports dynamic CMake version 3.3.0");
+                const fs::path bin_dir = cli.parent_path();
+                if (fs::is_regular_file(bin_dir / L"migratool-cli.exe", ec) &&
+                    fs::is_regular_file(bin_dir / L"migratool-cli-0.3.exe", ec)) {
+                    check(hash_file(bin_dir / L"migratool-cli.exe") == hash_file(bin_dir / L"migratool-cli-0.3.exe"),
+                          "migratool-cli.exe and migratool-cli-0.3.exe are byte-identical copies");
+                }
+                if (fs::is_regular_file(bin_dir / L"Migratool.exe", ec) &&
+                    fs::is_regular_file(bin_dir / L"Migratool-0.3.exe", ec)) {
+                    check(hash_file(bin_dir / L"Migratool.exe") == hash_file(bin_dir / L"Migratool-0.3.exe"),
+                          "Migratool.exe and Migratool-0.3.exe are byte-identical copies");
+                }
             }
         }
 

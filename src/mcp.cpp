@@ -319,8 +319,8 @@ int mcp_server(const std::optional<Project>& initial_project, const std::string&
                     {"serverInfo", {{"name", "migratool"}, {"version", ver_str}}},
                     {"instructions",
                      "Migratool v" + ver_str + " — AI Agent Project OS, Multi-Agent Coordinator & Causal Telemetry Engine. "
-                     "Flujo recomendado: agent_wake(include_working_set:true, after_compaction) -> repo_map / read_bundle(session_id, symbol, images) / search_pattern(patterns[]) -> batch_edit -> run_verified(commands[] / get_raw_evidence) -> code_audit -> session_audit(analyze/discover/compare). "
-                     "Perfiles MCP: --profile core (12 supertools, <4 KB), --profile agent-os, --profile full; --compact-wire omite structuredContent duplicado; project acepta ruta de carpeta, .json o nombre de workspace. "
+                     "Flujo recomendado: agent_wake(include_working_set:true) -> repo_map / read_bundle(session_id, context_epoch, symbol, images) / search_pattern(patterns[]) -> batch_edit -> run_verified(commands[] / get_raw_evidence) -> code_audit -> session_audit(analyze/discover/compare). "
+                     "Perfiles MCP: --profile core (12 herramientas, hasta 4000 bytes de esquema), --profile agent-os, --profile full; --compact-wire omite structuredContent duplicado; project acepta ruta de carpeta, .json o nombre de workspace. "
                      "env_tools, session_audit y visual_audit funcionan con o sin proyecto activo. Lecturas concurrentes WAL habilitadas (hasta 4 en paralelo)."}
                 });
                 continue;

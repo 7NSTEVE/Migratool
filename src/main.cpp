@@ -185,7 +185,7 @@ int wmain(int argc,wchar_t** argv) {
     std::unique_ptr<LiveSession> live;
     try {
         Args args(argc,argv);Json result;int code=0;
-        if(args.action=="help"||args.action=="--help"||args.action=="capabilities"||args.action=="--version"){result=capabilities();result["build"]=build_identity();result["scale_commands"]="agent sync --async | jobs | job | settings | acquire | reuse | doctor | export --out <ruta> [--format jsonl|json] [--async]";}
+        if(args.action=="help"||args.action=="--help"||args.action=="capabilities"||args.action=="--version"||args.action=="version"||args.action=="-v"){result=capabilities();result["build"]=build_identity();result["scale_commands"]="agent sync --async | jobs | job | settings | acquire | reuse | doctor | export --out <ruta> [--format jsonl|json] [--async]";}
         else if(args.action=="__coordinator"){args.allow({"--queue-only"});return scale_coordinator(Project::load(resolve_project(args)),false,!args.has("--queue-only"));}
         else if(args.action=="__analyze"){args.allow({"--input","--out"});return scale_analyzer(Project::load(resolve_project(args)),fs::path(wide(args.required("--input"))),fs::path(wide(args.required("--out"))));}
         else if(args.action=="projects") {args.allow({});result=registered_projects();}

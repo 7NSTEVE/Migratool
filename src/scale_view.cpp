@@ -50,8 +50,9 @@ std::string human(const std::string& key,const Json& value){if(value.is_null())r
     }
     if((key=="reread_pct"||key=="non_edit_turn_pct"||key=="quota_pct_delta")&&value.is_number()){
         const double d=value.get<double>();
-        if(key=="quota_pct_delta"&&d<=0.0)return "—";
-        char buf[32]{};snprintf(buf,sizeof(buf),"%.1f %%",d);return buf;
+        char buf[32]{};
+        snprintf(buf,sizeof(buf),key=="quota_pct_delta"?"%.1f pp":"%.1f %%",d);
+        return buf;
     }
     if(key=="platform"&&value.is_string()){
         const auto pl=value.get<std::string>();
@@ -117,7 +118,7 @@ std::wstring label(const std::string& key){
         {"build_id",L"Compilación"},{"conservation_tier",L"Nivel de conservación"},{"category",L"Categoría"},{"integration_completeness",L"Integración"},{"size_bytes",L"Tamaño"},{"file_count",L"Archivos"},{"reason",L"Motivo"},
         {"req_id",L"Requisito"},{"invariants_count",L"Invariantes"},{"traced_files",L"Archivos vinculados"},{"test_suite",L"Suite de prueba"},{"post_change_status",L"Vigencia"},{"status",L"Estado"},
         {"function_name",L"Función"},{"qualified_name",L"Símbolo"},{"cyclomatic_complexity",L"Complejidad"},{"analysis_source",L"Fuente AST"},{"triage_status",L"Validación"},{"rule_id",L"Regla"},{"severity",L"Severidad"},{"file_path",L"Archivo"},
-        {"platform",L"Agente"},{"file_name",L"Sesión"},{"total_turns",L"Turnos"},{"total_tool_calls",L"Llamadas"},{"input_tokens",L"Tok. in"},{"cache_read_tokens",L"Caché"},{"output_tokens",L"Tok. out"},{"reasoning_tokens",L"Razonamiento"},{"quota_pct_delta",L"Cuota 5h"},{"compactions",L"Compact."},{"reread_pct",L"Relectura"},{"non_edit_turn_pct",L"Sin edit."},{"migratool_calls",L"Migratool"},{"analyzed_at",L"Analizado (UTC)"}
+        {"platform",L"Agente"},{"file_name",L"Sesión"},{"total_turns",L"Turnos"},{"total_tool_calls",L"Llamadas"},{"input_tokens",L"Tok. in"},{"cache_read_tokens",L"Caché"},{"output_tokens",L"Tok. out"},{"reasoning_tokens",L"Razonamiento"},{"quota_pct_delta",L"Cuota 5h (pp)"},{"compactions",L"Compact."},{"reread_pct",L"Relectura"},{"non_edit_turn_pct",L"Sin edit."},{"migratool_calls",L"Migratool"},{"analyzed_at",L"Analizado (UTC)"}
     };
     const auto found=names.find(key);return found==names.end()?wide(key):found->second;
 }
@@ -360,7 +361,8 @@ struct ScaleView::Impl {
                 else if(key=="file_name")width=220;
                 else if(key=="total_turns"||key=="migratool_calls")width=74;
                 else if(key=="total_tool_calls"||key=="compactions")width=84;
-                else if(key=="quota_pct_delta"||key=="reread_pct"||key=="non_edit_turn_pct")width=86;
+                else if(key=="quota_pct_delta")width=116;
+                else if(key=="reread_pct"||key=="non_edit_turn_pct")width=86;
                 else if(key=="input_tokens"||key=="cache_read_tokens"||key=="output_tokens")width=90;
                 else if(key=="analyzed_at")width=168;
                 column.cx=key=="description"||key=="value"||key=="excerpt"?std::max<int>(px(320),bounds.right-ui::type_size(485,dpi)):ui::type_size(width,dpi);
@@ -809,7 +811,7 @@ struct ScaleView::Impl {
                         {"input_tokens",int64_t{0}},
                         {"cache_read_tokens",int64_t{0}},
                         {"output_tokens",int64_t{0}},
-                        {"quota_pct_delta",0.0},
+                        {"quota_pct_delta",nullptr},
                         {"compactions",int64_t{0}},
                         {"reread_pct",0.0},
                         {"non_edit_turn_pct",0.0},
@@ -842,7 +844,7 @@ struct ScaleView::Impl {
             value+=L"Turnos: "+std::to_wstring(item.value("total_turns",int64_t{0}))
                 +L" · Llamadas: "+std::to_wstring(item.value("total_tool_calls",int64_t{0}))
                 +L" · Compactaciones: "+std::to_wstring(item.value("compactions",int64_t{0}))
-                +L" · Cuota 5h Δ: "+wide(human("quota_pct_delta",item.value("quota_pct_delta",0.0)))
+                +L" · Cuota 5h Δ: "+wide(human("quota_pct_delta",item.value("quota_pct_delta",Json())))
                 +L" · Relectura: "+wide(human("reread_pct",item.value("reread_pct",0.0)))
                 +L" · Sin edición: "+wide(human("non_edit_turn_pct",item.value("non_edit_turn_pct",0.0)))
                 +L" · Migratool: "+std::to_wstring(item.value("migratool_calls",int64_t{0}))+L"\r\n";

@@ -534,6 +534,11 @@ Json select_affected_tests(const Project& p, Database& db, const std::vector<std
     };
 }
 
+static std::string read_session_prefix(const std::string& session_id) {
+    if (session_id.empty()) return {};
+    return "context:" + sha256(session_id) + ":";
+}
+
 Json tool_agent_wake(const Project& p, Database& db, const Json& args) {
     const auto t0 = std::chrono::steady_clock::now();
     runs_telemetry_schema(db);
@@ -621,17 +626,18 @@ Json tool_agent_wake(const Project& p, Database& db, const Json& args) {
     const bool after_compaction = args.value("after_compaction", false);
     const bool has_epoch = args.contains("compaction_epoch") && args["compaction_epoch"].is_number_integer();
     const std::string ws_session = args.value("session_id", "");
+    const std::string ws_prefix = read_session_prefix(ws_session);
     bool session_cache_evicted = false;
     int64_t compaction_evicted_rows = 0;
     if (after_compaction || has_epoch) {
         const int req_ep = has_epoch ? std::max(0, args["compaction_epoch"].get<int>()) : -1;
         if (!ws_session.empty()) {
             if (req_ep >= 0) {
-                db.exec("UPDATE session_read_cache SET in_context=0, compaction_epoch=MAX(compaction_epoch, ?) WHERE session_key=?",
-                        {req_ep, ws_session});
+                db.exec("UPDATE session_read_cache SET in_context=0, compaction_epoch=MAX(compaction_epoch, ?) WHERE session_key=? OR session_key LIKE ?",
+                        {req_ep, ws_session, ws_prefix + "%"});
             } else {
-                db.exec("UPDATE session_read_cache SET in_context=0, compaction_epoch=compaction_epoch+1 WHERE session_key=?",
-                        {ws_session});
+                db.exec("UPDATE session_read_cache SET in_context=0, compaction_epoch=compaction_epoch+1 WHERE session_key=? OR session_key LIKE ?",
+                        {ws_session, ws_prefix + "%"});
             }
         } else {
             if (req_ep >= 0) {
@@ -686,7 +692,10 @@ Json tool_agent_wake(const Project& p, Database& db, const Json& args) {
             });
         };
         if (!ws_session.empty()) {
-            auto crows = db.query("SELECT rel_path, sha256, in_context FROM session_read_cache WHERE session_key=? ORDER BY cached_at DESC LIMIT 15", {ws_session});
+            const auto crows = db.query(
+                "SELECT rel_path, sha256, in_context FROM session_read_cache "
+                "WHERE session_key=? OR session_key LIKE ? ORDER BY cached_at DESC, rowid DESC LIMIT 60",
+                {ws_session, ws_prefix + "%"});
             for (const auto& cr : crows) push_ws_file(cr["rel_path"].get<std::string>(), cr["sha256"].get<std::string>(), "session_read_cache", cr["in_context"].get<int>() != 0);
         } else {
             auto crows = db.query("SELECT rel_path, sha256, in_context FROM session_read_cache ORDER BY cached_at DESC LIMIT 10");
@@ -717,6 +726,7 @@ Json tool_agent_wake(const Project& p, Database& db, const Json& args) {
         {"tree_freshness", std::move(roots)},
         {"workstreams", std::move(ws_reconcile)},
         {"working_set", std::move(working_set)},
+        {"context_epoch", args.value("context_epoch", "")},
         {"multiagent_coordination", {
             {"registered_worktrees_count", wt_total},
             {"unintegrated_mandatory_worktrees_count", wt_unintegrated},
@@ -978,12 +988,17 @@ Json tool_read_bundle(const Project& p, Database& db, const Json& args) {
     if (req_items.empty()) throw std::runtime_error("read_bundle requiere items, paths o images");
     if (req_items.size() > 25) throw std::runtime_error("read_bundle soporta hasta 25 elementos por llamada");
 
-    const std::string session_id = args.value("session_id", args.value("dedup_session", false) ? ("actor:" + args.value("actor", "agent")) : "");
-    const bool use_session_cache = !session_id.empty();
+    const std::string session_id = args.value("session_id", "");
     const bool force_full_global = args.value("force_full", false);
     const bool after_compaction_global = args.value("after_compaction", false);
     const int req_compaction_epoch = (args.contains("compaction_epoch") && args["compaction_epoch"].is_number_integer())
         ? std::max(0, args["compaction_epoch"].get<int>()) : -1;
+    std::string context_epoch = args.value("context_epoch", "");
+    if (context_epoch.empty() && req_compaction_epoch >= 0) {
+        context_epoch = "epoch:" + std::to_string(req_compaction_epoch);
+    }
+    const bool use_session_cache = !session_id.empty() && !context_epoch.empty();
+    const std::string cache_session = use_session_cache ? (read_session_prefix(session_id) + sha256(context_epoch)) : "";
     const int64_t retention_bytes = (args.contains("context_window_retention_bytes") && args["context_window_retention_bytes"].is_number_integer())
         ? std::max<int64_t>(0, args["context_window_retention_bytes"].get<int64_t>())
         : int64_t(180000);
@@ -995,18 +1010,18 @@ Json tool_read_bundle(const Project& p, Database& db, const Json& args) {
     if (use_session_cache && after_compaction_global) {
         if (req_compaction_epoch >= 0) {
             db.exec("UPDATE session_read_cache SET in_context=0, compaction_epoch=MAX(compaction_epoch, ?) WHERE session_key=?",
-                    {req_compaction_epoch, session_id});
+                    {req_compaction_epoch, cache_session});
         } else {
             db.exec("UPDATE session_read_cache SET in_context=0, compaction_epoch=compaction_epoch+1 WHERE session_key=?",
-                    {session_id});
+                    {cache_session});
         }
     }
 
     int64_t session_cum_bytes = use_session_cache
-        ? db.integer("SELECT COALESCE(MAX(cumulative_bytes_at_read),0) FROM session_read_cache WHERE session_key=?", {session_id})
+        ? db.integer("SELECT COALESCE(MAX(cumulative_bytes_at_read),0) FROM session_read_cache WHERE session_key=?", {cache_session})
         : 0;
     int current_session_epoch = use_session_cache
-        ? static_cast<int>(db.integer("SELECT COALESCE(MAX(compaction_epoch),0) FROM session_read_cache WHERE session_key=?", {session_id}))
+        ? static_cast<int>(db.integer("SELECT COALESCE(MAX(compaction_epoch),0) FROM session_read_cache WHERE session_key=?", {cache_session}))
         : 0;
     if (req_compaction_epoch > current_session_epoch) current_session_epoch = req_compaction_epoch;
 
@@ -1164,22 +1179,20 @@ Json tool_read_bundle(const Project& p, Database& db, const Json& args) {
     };
 
     const int session_cache_max_rows = std::clamp(args.value("session_cache_max_rows", 500), 10, 5000);
-    auto upsert_session_cache = [&](const std::string& rel_p, const std::string& sk, const std::string& sha,
-                                    uint64_t f_frn, int tot_l, const std::string& raw_slice,
-                                    size_t returned_bytes, int ep_val) {
-        const std::string store_snap = (raw_slice.size() <= 262144) ? raw_slice : "";
+    struct ReadDelivery {
+        std::string path, selector, sha, snapshot;
+        int64_t frn;
+        int total_lines;
+        int epoch;
+        int64_t cum_bytes;
+    };
+    std::vector<ReadDelivery> deliveries;
+    auto remember_delivery = [&](const std::string& rel_p, const std::string& sk, const std::string& sha,
+                                 uint64_t f_frn, int tot_l, const std::string& raw_slice,
+                                 size_t returned_bytes, int ep_val) {
         session_cum_bytes += static_cast<int64_t>(returned_bytes);
-        db.exec(
-            "INSERT OR REPLACE INTO session_read_cache("
-            "session_key,rel_path,slice_key,sha256,frn,total_lines,cached_at,snapshot_text,"
-            "compaction_epoch,in_context,cumulative_bytes_at_read)"
-            "VALUES(?,?,?,?,?,?,?,?,?,1,?)",
-            {session_id, rel_p, sk, sha, static_cast<int64_t>(f_frn), tot_l, now(), store_snap,
-             ep_val, session_cum_bytes});
-        db.exec(
-            "DELETE FROM session_read_cache WHERE rowid NOT IN ("
-            "SELECT rowid FROM session_read_cache ORDER BY cached_at DESC, rowid DESC LIMIT ?)",
-            {session_cache_max_rows});
+        deliveries.push_back({rel_p, sk, sha, raw_slice.size() <= 262144 ? raw_slice : "",
+                              static_cast<int64_t>(f_frn), tot_l, ep_val, session_cum_bytes});
     };
 
     for (const auto& item : req_items) {
@@ -1207,7 +1220,7 @@ Json tool_read_bundle(const Project& p, Database& db, const Json& args) {
                 }
             }
             outline_only = item.value("outline_only", outline_only);
-            force_full = item.value("force_full", force_full);
+            force_full = force_full_global || item.value("force_full", false);
             item_after_compaction = item.value("after_compaction", false);
             diff_if_changed = item.value("diff_if_changed", diff_if_changed);
             numbered = item.value("with_line_numbers", numbered);
@@ -1239,7 +1252,8 @@ Json tool_read_bundle(const Project& p, Database& db, const Json& args) {
         read_frns.push_back(frn);
         tokens_raw += static_cast<int>(content.size() / 4);
 
-        if (!known_sha.empty() && known_sha == cur_sha && !force_full && !after_compaction_global && !item_after_compaction) {
+        // Conditional content check applies only outside the context_epoch protocol
+        if (context_epoch.empty() && !known_sha.empty() && known_sha == cur_sha && !force_full && !after_compaction_global && !item_after_compaction) {
             ++skipped_by_sha;
             results.push_back({
                 {"path", rel},
@@ -1277,11 +1291,7 @@ Json tool_read_bundle(const Project& p, Database& db, const Json& args) {
 
         // Multi-symbol extraction from the same file in a single disk read (`items[].symbols: [...]`)
         if (!req_symbols.empty()) {
-            std::string sym_key = "SYMS:";
-            for (size_t si = 0; si < req_symbols.size(); ++si) {
-                if (si > 0) sym_key += "+";
-                sym_key += req_symbols[si];
-            }
+            const std::string sym_key = Json::array({"symbols", req_symbols, ctx_lines, numbered}).dump();
             bool multi_rehydrated = false;
             std::string multi_rehydrate_reason;
             int write_epoch = current_session_epoch;
@@ -1289,7 +1299,7 @@ Json tool_read_bundle(const Project& p, Database& db, const Json& args) {
                 auto crows = db.query(
                     "SELECT sha256, cached_at, compaction_epoch, in_context, cumulative_bytes_at_read "
                     "FROM session_read_cache WHERE session_key=? AND rel_path=? AND slice_key=?",
-                    {session_id, rel, sym_key});
+                    {cache_session, rel, sym_key});
                 if (!crows.empty() && crows[0]["sha256"].get<std::string>() == cur_sha) {
                     const int row_in_ctx = crows[0]["in_context"].get<int>();
                     const int row_ep = crows[0]["compaction_epoch"].get<int>();
@@ -1352,8 +1362,12 @@ Json tool_read_bundle(const Project& p, Database& db, const Json& args) {
                     {"content", sbody}
                 });
             }
-            if (use_session_cache) {
-                upsert_session_cache(rel, sym_key, cur_sha, frn, total_lines, "", multi_chars, write_epoch);
+            if (max_bundle_chars > 0 && bundle_chars_used + multi_chars > max_bundle_chars && !results.empty()) {
+                deferred_paths.push_back({{"path", rel}, {"sha256", cur_sha}, {"total_lines", total_lines}, {"bytes", multi_chars}});
+                continue;
+            }
+            if (use_session_cache && found_cnt > 0) {
+                remember_delivery(rel, sym_key, cur_sha, frn, total_lines, "", multi_chars, write_epoch);
             }
             bundle_chars_used += multi_chars;
             tokens_returned += static_cast<int>(multi_chars / 4);
@@ -1408,8 +1422,8 @@ Json tool_read_bundle(const Project& p, Database& db, const Json& args) {
         const std::string slice_raw = slice_raw_oss.str();
         const std::string slice_str = slice_out_oss.str();
         const std::string slice_key = req_symbol.empty()
-            ? ("L" + std::to_string(sl) + "-" + std::to_string(el))
-            : ("SYM:" + req_symbol);
+            ? Json::array({"lines", sl, el, numbered}).dump()
+            : Json::array({"symbol", req_symbol, ctx_lines, numbered, symbol_found}).dump();
 
         // 3-State compaction-safe session read cache & compact unified diff on change!
         std::string rehydrated_status;
@@ -1418,7 +1432,7 @@ Json tool_read_bundle(const Project& p, Database& db, const Json& args) {
             auto crows = db.query(
                 "SELECT sha256, cached_at, snapshot_text, compaction_epoch, in_context, cumulative_bytes_at_read "
                 "FROM session_read_cache WHERE session_key=? AND rel_path=? AND slice_key=?",
-                {session_id, rel, slice_key});
+                {cache_session, rel, slice_key});
             if (!crows.empty() && !force_full) {
                 const std::string prev_sha = crows[0]["sha256"].get<std::string>();
                 const std::string cached_at = crows[0]["cached_at"].get<std::string>();
@@ -1461,7 +1475,7 @@ Json tool_read_bundle(const Project& p, Database& db, const Json& args) {
                                 {"total_lines", total_lines},
                                 {"signature_preview", sig_preview}
                             }},
-                            {"hint", "En ventana activa sin cambios; pase force_full:true o after_compaction:true si necesita rehidratar el texto completo."}
+                            {"hint", "En ventana activa sin cambios; cambie context_epoch o pase force_full:true si necesita rehidratar el texto completo."}
                         });
                         continue;
                     }
@@ -1471,8 +1485,10 @@ Json tool_read_bundle(const Project& p, Database& db, const Json& args) {
                     const std::string prev_snap = crows[0]["snapshot_text"].get<std::string>();
                     if (!prev_snap.empty()) {
                         const std::string udiff = build_compact_unified_diff(split_lines_st(prev_snap), slice_lines, 2);
-                        if (!udiff.empty() && udiff.size() * 100 < slice_raw.size() * 65) {
-                            upsert_session_cache(rel, slice_key, cur_sha, frn, total_lines, slice_raw, udiff.size(), write_epoch);
+                        const bool fits_bundle = max_bundle_chars == 0 || results.empty()
+                            || bundle_chars_used + udiff.size() <= max_bundle_chars;
+                        if (fits_bundle && !udiff.empty() && udiff.size() * 100 < slice_raw.size() * 65) {
+                            remember_delivery(rel, slice_key, cur_sha, frn, total_lines, slice_raw, udiff.size(), write_epoch);
                             ++returned_as_diff;
                             tokens_returned += static_cast<int>(udiff.size() / 4);
                             bundle_chars_used += udiff.size();
@@ -1495,7 +1511,6 @@ Json tool_read_bundle(const Project& p, Database& db, const Json& args) {
                     }
                 }
             }
-            upsert_session_cache(rel, slice_key, cur_sha, frn, total_lines, slice_raw, slice_str.size(), write_epoch);
         }
 
         if (max_bundle_chars > 0 && bundle_chars_used + slice_str.size() > max_bundle_chars && !results.empty()) {
@@ -1503,6 +1518,9 @@ Json tool_read_bundle(const Project& p, Database& db, const Json& args) {
             continue;
         }
 
+        if (use_session_cache) {
+            remember_delivery(rel, slice_key, cur_sha, frn, total_lines, slice_raw, slice_str.size(), write_epoch);
+        }
         bundle_chars_used += slice_str.size();
         tokens_returned += static_cast<int>(slice_str.size() / 4);
 
@@ -1550,6 +1568,29 @@ Json tool_read_bundle(const Project& p, Database& db, const Json& args) {
     if (!deferred_paths.empty()) {
         resp["budget_truncated"] = true;
         resp["deferred_items"] = std::move(deferred_paths);
+    }
+    if (use_session_cache) resp["context_epoch"] = context_epoch;
+
+    // Gateway response bounding may discard items. Only record deliveries when
+    // this envelope safely fits, including the gateway's budget/receipt fields.
+    const int wire_budget = args.value("token_budget", args.value("budget_tokens", 64000));
+    const bool exceeds_wire_budget = (wire_budget >= 256 && wire_budget <= 100000 &&
+                                      resp.dump().size() + 192 > static_cast<size_t>(wire_budget));
+    if (!deliveries.empty() && !exceeds_wire_budget) {
+        const std::string delivered_at = now();
+        for (const auto& d : deliveries) {
+            db.exec(
+                "INSERT OR REPLACE INTO session_read_cache("
+                "session_key,rel_path,slice_key,sha256,frn,total_lines,cached_at,snapshot_text,"
+                "compaction_epoch,in_context,cumulative_bytes_at_read)"
+                "VALUES(?,?,?,?,?,?,?,?,?,1,?)",
+                {cache_session, d.path, d.selector, d.sha, d.frn, d.total_lines, delivered_at,
+                 d.snapshot, d.epoch, d.cum_bytes});
+        }
+        db.exec(
+            "DELETE FROM session_read_cache WHERE rowid NOT IN ("
+            "SELECT rowid FROM session_read_cache ORDER BY cached_at DESC, rowid DESC LIMIT ?)",
+            {session_cache_max_rows});
     }
     return resp;
 }
